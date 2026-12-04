@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "sourceRevision": "frozen-v1-fixture",
+  "checks": [
+    {"name": "module-tests", "status": "passed", "evidence": ".project-workflow/tests.log"},
+    {"name": "independent-review", "status": "passed", "evidence": ".project-workflow/review.md"}
+  ],
+  "artifacts": [
+    {"application": "app", "path": "new.war", "sha256": "1fddb27e55aaf707e3fdde0e6835b76e1c8f7565de2b3cca0aae8b8ea4aaf49b"}
+  ]
+}

@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "projectRoot": "..",
+  "environments": {
+    "test": {
+      "managerUrl": "http://127.0.0.1:9/manager/text",
+      "usernameEnv": "TEST_MANAGER_USER",
+      "passwordEnv": "TEST_MANAGER_PASS",
+      "timeoutSeconds": 1,
+      "applications": {
+        "app": {
+          "contextPath": "/app",
+          "artifact": "new.war",
+          "checks": [
+            {"kind": "readiness", "url": "http://127.0.0.1:9/ready", "status": 200, "contains": "READY"},
+            {"kind": "version", "url": "http://127.0.0.1:9/version", "status": 200, "contains": "build-new"}
+          ]
+        }
+      }
+    }
+  }
+}

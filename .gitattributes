@@ -1,0 +1,4 @@
+# Preserve the installed bytes, including line endings, on every checkout.
+project-workflow/** -text
+project-develop/** -text
+project-deploy/** -text

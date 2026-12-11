@@ -33,6 +33,18 @@ class SpawnGuardContracts(unittest.TestCase):
                 args = {**configured_settings('architect'), **settings, 'message': 'Workflow role: architect\nReview.'}
                 self.assertTrue(denial({**self.event, 'tool_input': args}))
 
+    def test_encrypted_handoff_uses_visible_task_role_and_keeps_model_checks(self):
+        self.event['tool_name'] = 'collaborationspawn_agent'
+        self.args.update(configured_settings('architect'), task_name='workflow_architect__template_review',
+                         message='opaque encrypted handoff')
+        self.assertIsNone(denial(self.event))
+        for change in [dict(task_name='template_review'), dict(task_name='workflow_unknown__review'),
+                       dict(task_name='workflow_worker__review'), dict(model='gpt-6.2-sol'),
+                       dict(reasoning_effort='xhigh'), dict(fork_turns='all'), dict(message=''),
+                       dict(message='Workflow role: worker\nReview.')]:
+            with self.subTest(change=change):
+                self.assertTrue(denial({**self.event, 'tool_input': {**self.args, **change}}))
+
     def test_override_needs_the_users_instruction_identifying_the_changed_settings(self):
         quote = '这次复评请用 GPT-6.2 Sol，推理强度极高。'
         args = dict(fork_turns='none', model='gpt-6.2-sol', reasoning_effort='xhigh',
@@ -74,6 +86,7 @@ class SpawnGuardContracts(unittest.TestCase):
         cli = [sys.executable, '-B', str(Path(__file__).with_name('role_spawn.py'))]
         matcher = subprocess.check_output([*cli, '--matcher'], text=True).strip()
         template = json.loads(subprocess.check_output([*cli, 'architect'], text=True))
+        self.assertEqual(template['task_name'], 'workflow_architect__task')
         self.assertIsNone(denial({**self.event, 'tool_input': template}))
         for tool in ('spawn_agent', 'Agent', 'collaboration.spawn_agent', 'collaborationspawn_agent'):
             with self.subTest(tool=tool):

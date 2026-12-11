@@ -27,7 +27,7 @@ architect 保持只读并指出需更新的文档事实；实施者/主会话随
 ## 配置和调用
 
 1. 从已安装的 `project-develop/agents/roles.json` 读取所选角色的 model、reasoning_effort、description 和 instructions。委派说明包含具体问题、文件/变更范围、预期结果、完成条件及项目约定，复用现有任务记录，不另建台账。
-2. Codex 派发前用 `python <project-develop>/scripts/role_spawn.py <role>` 取得角色参数。同一配置可复用。保留消息首行 `Workflow role: <role>`，在后续行追加任务说明。将 `model`、`reasoning_effort` 和 `fork_turns="none"` 放在 `spawn_agent` 调用顶层，任务说明提供独立工作所需上下文。其他宿主使用其等效参数。
+2. Codex 派发前用 `python <project-develop>/scripts/role_spawn.py <role>` 取得角色参数。同一配置可复用。将模板任务名末尾的 `task` 换成具体任务名称，保留 `workflow_<role>__` 前缀。保留消息首行 `Workflow role: <role>`，在后续行追加任务说明。将 `model`、`reasoning_effort` 和 `fork_turns="none"` 放在 `spawn_agent` 调用顶层，任务说明提供独立工作所需上下文。其他宿主使用其等效参数。
 3. 宿主工具无法逐次指定模型或推理强度时，说明能力缺口。模型未在当前工具或账号可用目录出现时，核对可用性，按用户允许的替代方式执行，记录实际模型和验证限制。
 4. 所有经 project-workflow/project-develop 发起或间接委派的子代理均按职责选角色，不以 task_name 或技能名决定模型：代码/调用链调查归 explorer，官方资料核对归 researcher，实施/修复归 worker，方案判断、独立评审及裁判归 architect。`compatibility_review` 等临时名称以及 pstack 的 architect、reviewer、judge、panel 也遵循此映射；名称变化不能绕过配置。
 5. 用户明确指定的模型、强度及有效范围优先；否则模型和强度严格取角色配置，不因任务被称为复杂、严格或 strongest judgment 就套用插件默认值。若能力不足，先说明具体缺口及建议，不静默更换模型。
@@ -35,7 +35,7 @@ architect 保持只读并指出需更新的文档事实；实施者/主会话随
 
 普通委派和最终复评的验收同时核对派发参数及子会话 `turn_context` 中生效的模型和强度。缺少任一证据时该项保持待验。同一份宿主记录可离线复用。
 
-Codex 项目可在本地 `.codex/hooks.json` 为 `PreToolUse` 注册同步命令。将 `role_spawn.py --matcher` 的输出填入 `matcher`（包括桌面版的 `collaborationspawn_agent`），执行 `python -I -B "<已安装的 project-develop>/scripts/role_spawn.py" --hook`。在 Codex 的 Hooks 界面核对来源及信任状态。该钩子在创建子会话前核对显式参数和声明角色的配置。用户明确覆盖某个值时，在消息第二行用 `User override: ` 引述本次授权的用户原文，写明所改模型或强度；钩子只在数值不匹配时核对原会话。主会话负责判断授权含义和有效范围。
+Codex 项目可在本地 `.codex/hooks.json` 为 `PreToolUse` 注册同步命令。将 `role_spawn.py --matcher` 的输出填入 `matcher`（包括桌面版的 `collaborationspawn_agent`），执行 `python -I -B "<已安装的 project-develop>/scripts/role_spawn.py" --hook`。在 Codex 的 Hooks 界面核对来源及信任状态。该钩子在创建子会话前核对显式参数和声明角色的配置。桌面版加密任务说明时，钩子从任务名前缀读取角色，要求使用该角色的配置。可读取任务说明时，任务名和消息声明的角色须一致。用户明确覆盖某个值时，在消息第二行用 `User override: ` 引述本次授权的用户原文，写明所改模型或强度；消息可读取且数值不匹配时，钩子才核对原会话。主会话负责判断授权含义和有效范围。
 
 当前 architect 默认 Sol/high；其职责是设计或独立审查，不代表自动使用 Astra。主会话仍负责汇总证据和交付，不把日常检查交给长期设计顾问。
 

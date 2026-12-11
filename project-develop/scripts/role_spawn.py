@@ -81,16 +81,27 @@ def denial(event):
                        for key in ('model', 'reasoning_effort'))):
         return ('Choose the workflow role and run role_spawn.py ROLE. Pass its fork_turns, model and '
                 'reasoning_effort as spawn_agent arguments. Keep any explicit user selection in scope.')
-    lines = str(args.get('message', '')).splitlines()
-    if not lines or not lines[0].startswith('Workflow role: '):
-        return 'Start the handoff with the Workflow role line emitted by role_spawn.py ROLE.'
-    role = lines[0].removeprefix('Workflow role: ').strip()
+    message = args.get('message')
+    if not isinstance(message, str) or not message.strip():
+        return 'Include a task handoff in spawn_agent message.'
+    lines = message.splitlines()
+    handoff_role = None
+    if lines[0].startswith('Workflow role: '):
+        handoff_role = lines[0].removeprefix('Workflow role: ').strip()
+    # Codex collaboration v2 encrypts the handoff before the hook sees tool_input.
+    task_name = args.get('task_name', '')
+    task_role = re.fullmatch(r'workflow_([a-z]+)__[a-z0-9][a-z0-9_-]*', str(task_name))
+    if task_role and handoff_role is not None and task_role[1] != handoff_role:
+        return 'The workflow role in task_name must match the handoff role.'
+    role = task_role[1] if task_role else handoff_role
+    if not role:
+        return 'Use workflow_ROLE__task as task_name and keep the Workflow role line emitted by role_spawn.py ROLE.'
     try:
         expected = configured_settings(role)
     except KeyError:
         return f'Unknown or incomplete workflow role: {role}'
     if any(args[k] != value for k, value in expected.items()):
-        if len(lines) > 1 and lines[1].startswith('User override: '):
+        if handoff_role and len(lines) > 1 and lines[1].startswith('User override: '):
             quote = lines[1].removeprefix('User override: ').strip()
             if names_changed_settings(quote, args, expected) and user_quote(event, quote):
                 return None
@@ -118,7 +129,8 @@ def main():
                                                      'permissionDecisionReason': reason}}))
     else:
         try:
-            print(json.dumps({**configured_settings(args.role), 'message': f'Workflow role: {args.role}\n'}))
+            print(json.dumps({**configured_settings(args.role), 'task_name': f'workflow_{args.role}__task',
+                              'message': f'Workflow role: {args.role}\n'}))
         except KeyError:
             parser.error(f'Unknown or incomplete workflow role: {args.role}')
 

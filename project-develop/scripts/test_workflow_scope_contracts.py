@@ -86,7 +86,8 @@ class ScopeContracts(unittest.TestCase):
                     self.assertIn('Private environment/authentication path is not ignored', result['error'])
 
     def review_case(self, mutation=None):
-        def cli_turn(cli, root, output, label, prompt, config):
+        def cli_turn(cli, root, output, label, prompt, config, *, persistent):
+            self.assertTrue(persistent)
             put(output, 'run.jsonl', '')
             put(root, 'review.json', json.dumps({'disposition': 'changes_required',
                 'coverage': [{'lens': lens} for lens in dispatch.LENSES],
@@ -99,8 +100,11 @@ class ScopeContracts(unittest.TestCase):
                       'aggregated_output': 'Workflow overrides'}], None)
 
         with tempfile.TemporaryDirectory(prefix='workflow-scope-contract-') as folder:
-            with patch.object(dispatch, 'cli_turn', cli_turn), patch.object(dispatch, 'check',
-                    side_effect=lambda root, scope: subprocess.CompletedProcess([], 0 if scope == 'compile' else 1)), contextlib.redirect_stdout(io.StringIO()):
+            with (patch.object(dispatch, 'cli_turn', cli_turn),
+                  patch.object(dispatch, 'runtime', return_value=([], [])),
+                  patch.object(dispatch, 'check', side_effect=lambda root, scope:
+                               subprocess.CompletedProcess([], 0 if scope == 'compile' else 1)),
+                  contextlib.redirect_stdout(io.StringIO())):
                 return dispatch.run_case('review', Path(folder) / 'output', Path(folder), {}, 'unused')
 
     def test_review_allows_only_report(self):

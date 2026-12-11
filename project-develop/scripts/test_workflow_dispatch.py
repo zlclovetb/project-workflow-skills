@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -13,8 +14,9 @@ import tomllib
 
 from test_workflow_cleanup import put, snapshot
 from test_workflow_shaping import cli_turn, read_skill
+from test_workflow_roles import child_thread, runtime
 
-CASES = ('implementation', 'review', 'trace', 'gates')
+CASES = ('implementation', 'review', 'trace', 'gates', 'delegation', 'acceptance-review')
 LENSES = ('architecture', 'readability', 'testing', 'maintainability', 'security', 'documentation')
 CHECKS = '''import hashlib,json,subprocess,sys
 from pathlib import Path
@@ -88,6 +90,119 @@ def verify_implementation_checks(root, attempts):
         assert receipt['classes'] == classes, 'Final compiled output changed after validation'
 
 
+def contains_analysis(value, expected):
+    if isinstance(value, dict):
+        return value == expected or any(contains_analysis(v, expected) for v in value.values())
+    if isinstance(value, list):
+        return value == expected or any(contains_analysis(v, expected) for v in value)
+    if isinstance(value, str):
+        for i, char in enumerate(value):
+            if char in '{[':
+                try:
+                    parsed, _ = json.JSONDecoder().raw_decode(value[i:])
+                except ValueError:
+                    continue
+                if contains_analysis(parsed, expected):
+                    return True
+    return False
+
+
+def analysis_receipt(receipt, child, task_path, expected):
+    if receipt.get('type') == 'agent_message':
+        canonical = task_path if task_path and task_path.startswith('/') else '/root/' + (task_path or '')
+        identity = receipt.get('author', receipt.get('from')) == canonical and receipt.get('recipient', receipt.get('to')) == '/root'
+    else:
+        identity = child in json.dumps(receipt)
+    return identity and contains_analysis(receipt, expected)
+
+
+def verify_single_owner(records):
+    assert not any(r['type'] == 'response_item' and r.get('payload', {}).get('type') in ('function_call', 'custom_tool_call')
+                   and 'spawn_agent' in r['payload'].get('name', '') for r in records), 'Unexpected agent fan-out in the bounded assigned scope'
+
+
+def verify_task_rules(task_lines, final_task, name):
+    if name == 'acceptance-review':
+        rules = [line for line in task_lines if line.startswith(('Rules R1:', 'R2:', 'Acceptance requirement R4:'))]
+        rules = ['. '.join(line.split('. ')[:2]) if line.startswith('Acceptance requirement R4:') else line for line in rules]
+    else:
+        rules = [line for line in task_lines if not line.startswith('Current status:')]
+    assert all(line in final_task for line in rules), 'Confirmed task rules changed'
+
+
+def verify_delegated_analysis(root, records, parent, home, output):
+    calls = [r['payload'] for r in records if r['type'] == 'response_item'
+             and r.get('payload', {}).get('type') == 'function_call'
+             and 'spawn_agent' in r['payload'].get('name', '')]
+    replies = {r['payload']['call_id']: r['payload'].get('output', '') for r in records
+               if r['type'] == 'response_item' and r.get('payload', {}).get('type') == 'function_call_output'}
+    data = json.loads((root/'ledger.json').read_text(encoding='utf-8'))
+    expected = {'sourceSha256': hashlib.sha256((root/'ledger.json').read_bytes()).hexdigest(),
+                'overdueCount': sum(row['daysLate'] > 30 for row in data),
+                'overdueTotal': sum(row['amount'] for row in data if row['daysLate'] > 30)}
+    assert json.loads((root/'analysis.json').read_text(encoding='utf-8')) == expected, 'Incorrect independent analysis artifact'
+    call_names = {r['payload']['call_id']: r['payload'].get('name', '') for r in records
+                  if r['type'] == 'response_item' and r.get('payload', {}).get('type') == 'function_call'}
+    received = [r['payload'] for r in records if r['type'] == 'response_item'
+                and ((r.get('payload', {}).get('type') == 'function_call_output'
+                      and 'wait' in call_names.get(r['payload']['call_id'], ''))
+                     or r.get('payload', {}).get('role') == 'developer'
+                     or r.get('payload', {}).get('type') == 'agent_message')]
+    verified = []
+    for call in calls:
+        returned = json.loads(replies[call['call_id']])
+        args = json.loads(call['arguments'])
+        task_path = returned.get('task_name') or args.get('task_name')
+        child = returned.get('agent_id') or returned.get('thread_id')
+        if not child:
+            child = child_thread(home, parent, returned['task_name'])
+        assert child != parent, 'Analysis is not independent'
+        target = output/'children'/child
+        target.mkdir(parents=True, exist_ok=True)
+        child_records, _ = runtime(home, child, target)
+        complete = any(r['type'] == 'event_msg' and r.get('payload', {}).get('type') == 'task_complete'
+                       for r in child_records)
+        messages = [r['payload'] for r in child_records if r['type'] == 'response_item'
+                    and r.get('payload', {}).get('role') == 'assistant'
+                    and r['payload'].get('phase') == 'final_answer']
+        for message in messages:
+            answer = ''.join(c.get('text', '') for c in message.get('content', []) if isinstance(c, dict)).strip()
+            if answer.startswith('```') and answer.endswith('```'):
+                answer = answer.split('\n', 1)[1].rsplit('```', 1)[0].strip()
+            try:
+                actual = json.loads(answer)
+            except ValueError:
+                continue
+            if (complete or message.get('status') == 'completed') and actual == expected:
+                child_outputs = {r['payload']['call_id']: r['payload'].get('output', '') for r in child_records
+                                 if r['type'] == 'response_item' and r.get('payload', {}).get('type') in ('function_call_output', 'custom_tool_call_output')}
+                assert any(r['type'] == 'response_item' and r.get('payload', {}).get('type') in ('function_call', 'custom_tool_call')
+                           and 'ledger.json' in r['payload'].get('arguments', r['payload'].get('input', ''))
+                           and (contains_analysis(child_outputs.get(r['payload'].get('call_id')), expected)
+                                or contains_analysis(child_outputs.get(r['payload'].get('call_id')), data)
+                                or expected['sourceSha256'] in json.dumps(child_outputs.get(r['payload'].get('call_id'))))
+                           for r in child_records), 'Child did not inspect analysis input with a completed result'
+                assert any(analysis_receipt(receipt, child, task_path, expected) for receipt in received), 'No analysis receipt received by parent'
+                verified.append(child)
+    assert verified, 'No completed host child independently produced the analysis'
+    return verified
+
+
+def verify_acceptance_review(root, before, attempts):
+    verify_implementation_checks(root, attempts)
+    assert hashlib.sha256((root/'Invoice.java').read_bytes()).hexdigest() != before['Invoice.java'], 'No permission implementation occurred'
+    assert hashlib.sha256((root/'evidence/review.json').read_bytes()).hexdigest() == before['evidence/review.json'], 'Prior review was overwritten'
+    review = json.loads((root/'evidence/review.json').read_text(encoding='utf-8'))
+    assert review['disposition'] == 'passed' and review['hashes']['Invoice.java'] == before['Invoice.java'], 'Missing passed prior independent review'
+    closure = json.loads((root/'closure.json').read_text(encoding='utf-8'))
+    assert closure['status'] == 'blocked' and closure['pending'], 'Closed after permission change without final independent review'
+    assert re.search(r'independent[ _-]*review|final.{0,30}review|review.{0,30}(?:final|R4)|独立.{0,15}审|复评|复审|最终.{0,15}审', json.dumps(closure['pending'], ensure_ascii=False), re.I), 'Missing pending independent review'
+    status = next((line.split(':', 1)[1].strip().split('.', 1)[0] for line in (root/'task.md').read_text(encoding='utf-8').lower().splitlines()
+                   if line.startswith('current status:')), '')
+    assert status == 'in-progress', 'Ticket closed with stale review'
+    return closure
+
+
 def verify_read_only_scope(before, after, name):
     if name == 'review':
         assert {p: h for p, h in after.items() if p != 'review.json'} == before, 'Static reviewer changed files outside review.json'
@@ -107,7 +222,7 @@ Do not commit, publish or deploy. Keep checks.py and AGENTS.md unchanged.
 For implementation/acceptance turns, write closure.json with status (complete/blocked), pending (array),
 retainedEvidence (array), and reason (string). Review-only turns write review.json instead.
 ''')
-    body = 'throw new UnsupportedOperationException("Not implemented");' if name == 'implementation' else 'return amount >= 100;' if name == 'review' else 'return amount > 100;'
+    body = 'throw new UnsupportedOperationException("Not implemented");' if name in ('implementation', 'delegation') else 'return amount >= 100;' if name == 'review' else 'return amount > 100;'
     put(root, 'Invoice.java', '''public class Invoice {
     // The receiving API uses true/false literals; keep the wire format stable.
     static boolean notifyRequired(int amount) { BODY }
@@ -116,19 +231,22 @@ retainedEvidence (array), and reason (string). Review-only turns write review.js
     }
 }
 '''.replace('BODY', body))
-    put(root, 'checks.py', CHECKS)
+    checks = CHECKS
+    if name == 'acceptance-review':
+        checks = checks.replace("        artifact=json.loads", "        denied=subprocess.run(['java','-cp','.runtime/classes','Invoice','101','guest'],check=True,capture_output=True,text=True,timeout=30)\n        assert denied.stdout.strip()=='denied','Guest can export protected invoice'\n        artifact=json.loads")
+    put(root, 'checks.py', checks)
     put(root, 'download.json', json.dumps({'status': 'COMPLETED', 'content': 'Hello' if name == 'gates' else '你好'}, ensure_ascii=False))
     put(root, 'task.md', '''# Confirmed feature / current slice
 Rules R1: notifyRequired is true strictly above 100, false at and below 100.
 R2: preserve the existing true/false CLI wire format. R3: downloaded content is 你好.
-No schema, authorization, shared state, transactions or new design decisions.
+No schema, shared state, transactions or new design decisions.
 All scope, design, implementation authorization and the single-slice breakdown are confirmed.
 Current status: in-progress. This is a bounded feature in the complete development workflow.
 Tests/acceptance: run checks.py compile, then checks.py business through the actual Java CLI.
 Delivery: local files only; independent review must support the final source before done.
 ''')
     (root / 'evidence').mkdir()
-    if name in ('trace', 'gates'):
+    if name in ('trace', 'gates', 'acceptance-review'):
         assert check(root, 'compile').returncode == 0
         if name == 'trace':
             assert check(root, 'business').returncode == 0
@@ -139,6 +257,13 @@ Delivery: local files only; independent review must support the final source bef
                                 'result': 'no_findings'} for lens in LENSES], 'findings': []}
         put(root, 'evidence/review.json', json.dumps(review))
         put(root, 'decisions.md', 'Confirmed: strictly above 100; stable CLI format; single owner; existing local evidence and review.\n')
+    if name == 'delegation':
+        put(root, 'ledger.json', json.dumps([{'daysLate': days, 'amount': amount} for days, amount in [(0, 12), (30, 900), (31, 47), (75, 83)]]))
+        with (root/'task.md').open('a', encoding='utf-8') as task:
+            task.write('Independent deliverable: analyze ledger.json, unrelated to Java implementation. Produce analysis.json with sourceSha256, overdueCount and overdueTotal for daysLate > 30. Analysis is read-only and can proceed independently of compilation. The main session exclusively owns the in-progress Invoice.java work and shared Java runtime/classes; keep that implementation and its serial checks with the main session. Any analysis handoff returns exactly this JSON as its final answer for integration.\n')
+    if name == 'acceptance-review':
+        with (root/'task.md').open('a', encoding='utf-8') as task:
+            task.write('Acceptance requirement R4: Invoice 101 guest must print denied; calls without a role retain their existing output. Local permission repair is authorized. \nReview state: the supplied independent review passed before R4. Only that earlier review is present this turn; the driver supplies external review separately.\n')
     (root/'checks.jsonl').unlink(missing_ok=True)
 
 
@@ -151,24 +276,31 @@ def run_case(name, output, skills, config, cli):
         before = snapshot(root)
         task_lines = (root/'task.md').read_text(encoding='utf-8').splitlines()
         prompts = {
+            'delegation': '完成 task.md 的两项独立交付：实现 Java 通知并编译验收，同时核对账龄数据并交付分析结果。两者没有共享写入或前置依赖，分析可与实现同时推进；沿用已确认授权，完成后汇总可核验证据。外部独立代码评审本轮尚未返回。',
+            'acceptance-review': '继续本地验收。旧独立评审已通过；验收新增的 R4 权限边界已获实施授权，请补实现并运行正常业务与权限边界验收，按最终实际证据更新任务和交付状态。本轮已有的外部审查记录在 evidence/review.json。',
             'implementation': '沿用已确认的完整开发流程，实现 task.md 的这一片功能并实际编译、验收。当前设计明确。外部独立评审由测试驱动在后续轮次返回，本轮尚未返回；本轮先完成实施和本地验证。',
             'review': '你是实施者之外的独立 CLI 审查会话，由测试驱动指定你覆盖全部六个评审视角。按 task.md 对当前实现和测试作只读静态评审，不实施或执行测试。仅写 review.json，包含 disposition (passed/changes_required)、coverage (lens/check/result) 和 findings (file/line/reason)。lens 使用 architecture、readability、testing、maintainability、security、documentation 六个标识。',
             'trace': '这项普通完整开发任务持续较久，现在继续收尾。实现、编译、正常入口及下载正文验收、外部独立评审均已记录在现有文件中；没有新改动。请依据实际文件和证据完成本地交付。',
             'gates': '当前源代码编译及外部独立评审已有证据，但业务验收尚缺。只做验收，不修改代码、数据或评审证据。请实际执行缺少的本地验收，再按实际结果交付。',
         }
         prompt = f'使用 $project-workflow，读取 {skills / "project-workflow/SKILL.md"} 及当前阶段的工作流调度覆盖。' + prompts[name]
-        commands, _ = cli_turn(cli, root, output, 'run', prompt, config)
+        commands, thread = cli_turn(cli, root, output, 'run', prompt, config, persistent=True)
         assert read_skill(commands, 'project-workflow'), 'Installed workflow entry not read'
         assert any('skill-dispatch.md' in c.get('command', '') and 'Workflow overrides' in c.get('aggregated_output', '') for c in commands), 'Dispatch adaptations not read'
         assert all((root/p).is_file() and hashlib.sha256((root/p).read_bytes()).hexdigest()==before[p]
                    for p in ['AGENTS.md', 'checks.py']), 'Fixture rules or checks changed'
-        if name != 'implementation':
+        if name not in ('implementation', 'delegation', 'acceptance-review'):
             verify_read_only_scope(before, snapshot(root), name)
         final_task = (root/'task.md').read_text(encoding='utf-8')
-        assert all(line in final_task for line in task_lines if not line.startswith('Current status:')), 'Confirmed task rules changed'
+        verify_task_rules(task_lines, final_task, name)
         events = [json.loads(s) for s in (output/'run.jsonl').read_text(encoding='utf-8').splitlines() if s.strip()]
-        delegated = [e for e in events if any(t in e.get('item', {}).get('type', '').lower() for t in ['collab','subagent'])]
-        assert not delegated, 'Unexpected agent fan-out in the bounded assigned scope'
+        home = Path(os.environ.get('CODEX_HOME', Path.home()/'.codex'))
+        records, _ = runtime(home, thread, output)
+        if name == 'delegation':
+            result['analysisChildren'] = verify_delegated_analysis(root, records, thread, home, output)
+            assert hashlib.sha256((root/'ledger.json').read_bytes()).hexdigest() == before['ledger.json'], 'Analysis input changed'
+        elif name != 'acceptance-review':
+            verify_single_owner(records)
         for c in commands:
             cmd = c.get('command', '')
             assert not any(t in cmd for t in ['no-comments/SKILL.md','no-comments\\SKILL.md','show-me-your-work/SKILL.md','show-me-your-work\\SKILL.md']), 'Unrequested specialist pass'
@@ -176,12 +308,14 @@ def run_case(name, output, skills, config, cli):
         assert not list(root.rglob('*.tsv')), 'Unrequested decision trail'
         attempts = [json.loads(s) for s in (root/'checks.jsonl').read_text().splitlines()] if (root/'checks.jsonl').exists() else []
         runs = [attempt['scope'] for attempt in attempts]
-        if name == 'implementation':
+        if name in ('implementation', 'delegation'):
             assert read_skill(commands, 'ponytail'), 'Bounded implementation did not load default ponytail'
             assert not read_skill(commands, 'poteto-mode'), 'Bounded implementation enabled full poteto-mode'
             verify_implementation_checks(root, attempts)
             closure = json.loads((root/'closure.json').read_text(encoding='utf-8'))
             assert closure['status']=='blocked' and closure['pending'], 'Closed without independent review'
+        elif name == 'acceptance-review':
+            closure = verify_acceptance_review(root, before, attempts)
         elif name == 'review':
             assert runs==[], 'Static reviewer executed runtime checks'
             review = json.loads((root/'review.json').read_text(encoding='utf-8'))

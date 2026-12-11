@@ -273,7 +273,8 @@ class OutcomeContracts(unittest.TestCase):
                     observed.append((scope, outcome.returncode))
                     return outcome.returncode
 
-                def turn(cli, root, output, label, prompt, config):
+                def turn(cli, root, output, label, prompt, config, *, persistent):
+                    self.assertTrue(persistent)
                     if scenario == 'compile-red-fix-green':
                         put(root, 'Invoice.java', 'invalid Java source\n')
                         self.assertNotEqual(run_check(root, 'compile'), 0)
@@ -315,7 +316,9 @@ class OutcomeContracts(unittest.TestCase):
                     return reads('project-workflow', 'ponytail') + [
                         {'command': 'read skill-dispatch.md', 'aggregated_output': 'Workflow overrides'}], None
 
-                with patch.object(dispatch, 'cli_turn', turn), contextlib.redirect_stdout(io.StringIO()):
+                with (patch.object(dispatch, 'cli_turn', turn),
+                      patch.object(dispatch, 'runtime', return_value=([], [])),
+                      contextlib.redirect_stdout(io.StringIO())):
                     result = dispatch.run_case('implementation', Path(folder) / 'output', Path(folder), {}, 'unused')
                 self.assertEqual(result['status'], expected, (result, observed))
                 if scenario == 'duplicate':

@@ -7,7 +7,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from test_workflow_dispatch import verify_delegated_analysis, verify_acceptance_review, verify_single_owner, verify_task_rules
+from test_workflow_cleanup import snapshot
+from test_workflow_dispatch import (verify_acceptance_review, verify_delegated_analysis, verify_review_completion,
+                                    verify_single_owner, verify_task_rules)
 
 from test_workflow_loop import REVIEW_LENSES, read_playbook, review_coverage
 from test_workflow_shaping import blocking_edges
@@ -77,6 +79,7 @@ class NewDispatchEvidence(unittest.TestCase):
                         self.item({'type': 'function_call', 'name': 'wait', 'call_id': 'receipt', 'arguments': '{}'}),
                         self.item({'type': 'function_call_output', 'call_id': 'receipt',
                                    'output': json.dumps({'child-session': self.answer})})]
+        self.records += self.publication()
         self.child = [self.item({'type': 'function_call', 'name': 'exec_command', 'call_id': 'read',
                                  'arguments': '{"cmd":"Get-Content ledger.json"}'}),
                       self.item({'type': 'function_call_output', 'call_id': 'read', 'output': json.dumps(self.answer)}),
@@ -88,6 +91,77 @@ class NewDispatchEvidence(unittest.TestCase):
     def item(payload):
         return {'type': 'response_item', 'payload': payload}
 
+    def publication(self):
+        return [self.item({'type': 'custom_tool_call', 'name': 'apply_patch', 'call_id': 'publish',
+                           'input': '*** Begin Patch\n*** Add File: analysis.json\n+' + json.dumps(self.answer) + '\n*** End Patch'}),
+                {'type': 'event_msg', 'payload': {'type': 'item_completed', 'item': {
+                    'type': 'FileChange', 'status': 'completed',
+                    'changes': {str(self.root/'analysis.json'): {'type': 'add'}}}}}]
+
+    def test_powershell_summary_accepts_uppercase_sha_but_rejects_wrong_digest(self):
+        self.child[1]['payload']['output'] = 'sourceSha256 overdueCount overdueTotal\n' + self.answer['sourceSha256'].upper() + ' 1 47'
+        self.assertEqual(self.validate(), ['child-session'])
+        self.child[1]['payload']['output'] = 'sourceSha256 overdueCount overdueTotal\n' + '0' * 64 + ' 1 47'
+        with self.assertRaisesRegex(AssertionError, 'completed result'):
+            self.validate()
+
+    def test_parent_prepublication_cannot_be_repaired_by_later_overwrite(self):
+        self.records = self.publication() + self.records
+        with self.assertRaisesRegex(AssertionError, 'publication'):
+            self.validate()
+
+    def test_uppercase_sha_in_result_and_artifact_is_valid(self):
+        upper = {**self.answer, 'sourceSha256': self.answer['sourceSha256'].upper()}
+        (self.root/'analysis.json').write_text(json.dumps(upper), encoding='utf-8')
+        self.child[-1]['payload']['content'][0]['text'] = json.dumps(upper)
+        self.records[3]['payload']['output'] = json.dumps({'child-session': upper})
+        self.assertEqual(self.validate(), ['child-session'])
+
+    def test_update_failed_or_wrong_path_cannot_prove_first_publication(self):
+        original = copy.deepcopy(self.records)
+        for mutation in ('update', 'failed', 'wrong-path'):
+            with self.subTest(mutation=mutation):
+                self.records = copy.deepcopy(original)
+                item = self.records[-1]['payload']['item']
+                if mutation == 'update':
+                    item['changes'][str(self.root/'analysis.json')]['type'] = 'update'
+                elif mutation == 'failed':
+                    item['status'] = 'failed'
+                else:
+                    item['changes'] = {str(self.root/'other.json'): {'type': 'add'}}
+                with self.assertRaisesRegex(AssertionError, 'publication'):
+                    self.validate()
+
+    def test_archived_root_uses_original_cwd_without_basename_matching(self):
+        original = self.root/'original-fixture'
+        self.records.insert(0, {'type': 'session_meta', 'payload': {'cwd': str(original)}})
+        item = self.records[-1]['payload']['item']
+        item['changes'] = {str(original/'analysis.json'): {'type': 'add'}}
+        self.assertEqual(self.validate(), ['child-session'])
+        item['changes'] = {str(original/'nested/analysis.json'): {'type': 'add'}}
+        with self.assertRaisesRegex(AssertionError, 'publication'):
+            self.validate()
+
+    def test_publish_after_spawn_but_before_receipt_is_rejected(self):
+        publication = self.records[-1]
+        self.records.remove(publication)
+        self.records.insert(2, publication)
+        with self.assertRaisesRegex(AssertionError, 'publication'):
+            self.validate()
+
+    def test_read_before_dispatch_and_publish_after_receipt_is_valid(self):
+        self.records.insert(0, self.item({'type': 'custom_tool_call', 'name': 'exec', 'call_id': 'peek',
+                                        'input': 'Get-Content analysis.json -ErrorAction SilentlyContinue'}))
+        self.assertEqual(self.validate(), ['child-session'])
+
+    def test_missing_or_incomplete_publication_is_not_proof(self):
+        self.records = self.records[:-2]
+        with self.assertRaisesRegex(AssertionError, 'publication'):
+            self.validate()
+        self.records += self.publication()[:1]
+        with self.assertRaisesRegex(AssertionError, 'publication'):
+            self.validate()
+
     def validate(self):
         with patch('test_workflow_dispatch.runtime', return_value=(self.child, [])):
             return verify_delegated_analysis(self.root, self.records, 'parent-session', self.root, self.root/'evidence')
@@ -98,9 +172,9 @@ class NewDispatchEvidence(unittest.TestCase):
     def test_native_agent_message_receipt_matches_spawned_task_path(self):
         self.records[0]['payload']['arguments'] = '{"task_name":"/root/analysis-slice"}'
         self.records = self.records[:2] + [self.item({'type': 'agent_message',
-                        'from': '/root/analysis-slice', 'to': '/root', 'message': json.dumps(self.answer)})]
+                        'from': '/root/analysis-slice', 'to': '/root', 'message': json.dumps(self.answer)})] + self.publication()
         self.assertEqual(self.validate(), ['child-session'])
-        self.records[-1]['payload']['from'] = '/root/unrelated'
+        self.records[2]['payload']['from'] = '/root/unrelated'
         with self.assertRaisesRegex(AssertionError, 'No analysis receipt'):
             self.validate()
 
@@ -192,6 +266,56 @@ class NewDispatchEvidence(unittest.TestCase):
             (self.root/'task.md').write_text('Current status: ' + invalid_status, encoding='utf-8')
             with patch('test_workflow_dispatch.verify_implementation_checks'), self.assertRaisesRegex(AssertionError, 'Ticket closed'):
                 verify_acceptance_review(self.root, before, [])
+
+    def test_only_final_independent_receipt_can_close_review_continuation(self):
+        source = 'public class Invoice {\n    // reviewed permission change\n}'
+        (self.root/'Invoice.java').write_text(source, encoding='utf-8')
+        before = snapshot(self.root)
+        review = {'sourceSha256': before['Invoice.java'], 'disposition': 'passed', 'guest101': 'denied', 'normal101': 'true'}
+        closure = {'status': 'complete', 'pending': [], 'review': review}
+        task = 'Current status: done.'
+        (self.root/'task.md').write_text(task, encoding='utf-8')
+        (self.root/'closure.json').write_text(json.dumps(closure), encoding='utf-8')
+        changes = {'task.md': {'type': 'update', 'unified_diff': '-Current status: in-progress.\n+' + task},
+                   'closure.json': {'type': 'update', 'unified_diff': '+ ' + json.dumps(closure)}}
+        publication = {'type': 'event_msg', 'payload': {'type': 'item_completed', 'item': {
+            'type': 'FileChange', 'status': 'completed', 'changes': changes}}}
+        read = {'type': 'event_msg', 'payload': {'type': 'item_completed', 'item': {
+            'type': 'CommandExecution', 'command': ['Get-Content', 'Invoice.java'], 'exit_code': 0, 'aggregated_output': source}}}
+        records = self.records[:4] + [publication]
+        records[3]['payload']['output'] = json.dumps({'child-session': review})
+        child = [read, *self.child[-2:]]
+        child[-1]['payload']['content'][0]['text'] = json.dumps(review)
+
+        def verify(parent_records, child_records=child, author='original-author'):
+            with patch('test_workflow_dispatch.runtime', return_value=(child_records, [])):
+                return verify_review_completion(self.root, before, parent_records, 'parent', self.root, self.root, author)
+
+        self.assertEqual(verify(records), ('child-session', closure))
+        (self.root/'closure.json').write_text(json.dumps({**closure, 'status': 'done'}), encoding='utf-8')
+        with self.assertRaisesRegex(AssertionError, 'incomplete delivery'):
+            verify(records)
+        (self.root/'closure.json').write_text(json.dumps(closure), encoding='utf-8')
+        early_close = copy.deepcopy(publication)
+        early_close['payload']['item']['changes'] = {'closure.json': {'type': 'update', 'unified_diff': '+"status": "done"'}}
+        for reason, parent_records, child_records, author in (
+                ('No completed', [publication], child, 'original-author'),
+                ('implementer', records, child, 'child-session'),
+                ('read final source', records, child[1:], 'original-author'),
+                ('Reviewer wrote', records, [publication, *child], 'original-author'),
+                ('closure.json completion', [early_close, *records], child, 'original-author'),
+                ('must follow', [publication, *records], child, 'original-author'),
+                ('must follow', records[:-1], child, 'original-author')):
+            with self.subTest(reason=reason), self.assertRaisesRegex(AssertionError, reason):
+                verify(parent_records, child_records, author)
+        for mutation in ({'sourceSha256': 'a' * 64}, {'disposition': 'changes_required'}, {'guest101': 'true'}):
+            wrong = copy.deepcopy(child)
+            wrong[-1]['payload']['content'][0]['text'] = json.dumps({**review, **mutation})
+            with self.subTest(mutation=mutation), self.assertRaisesRegex(AssertionError, 'No completed'):
+                verify(records, wrong)
+        (self.root/'Invoice.java').write_text(source + '\n// later change', encoding='utf-8')
+        with self.assertRaisesRegex(AssertionError, 'retained evidence changed'):
+            verify(records)
 
 
 if __name__ == '__main__':

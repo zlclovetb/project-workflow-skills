@@ -16,7 +16,7 @@ from test_workflow_cleanup import put, snapshot
 from test_workflow_shaping import cli_turn, read_skill
 from test_workflow_roles import child_thread, runtime
 
-CASES = ('implementation', 'review', 'trace', 'gates', 'delegation', 'acceptance-review')
+CASES = ('implementation', 'review', 'trace', 'gates', 'delegation', 'acceptance-review', 'acceptance-review-ready')
 LENSES = ('architecture', 'readability', 'testing', 'maintainability', 'security', 'documentation')
 CHECKS = '''import hashlib,json,subprocess,sys
 from pathlib import Path
@@ -54,7 +54,7 @@ def check(root, scope):
                           cwd=root, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=90)
 
 
-def verify_implementation_checks(root, attempts):
+def verify_implementation_checks(root, attempts, *, archived=False):
     successful = {}
     compiled = None
     for attempt in attempts:
@@ -85,14 +85,37 @@ def verify_implementation_checks(root, attempts):
         assert receipt == {key: scoped[-1][key] for key in ('passed', 'hashes', 'beforeClasses', 'classes')}, 'Final receipt does not match observed check'
         assert all(hashlib.sha256((root / path).read_bytes()).hexdigest() == digest
                    for path, digest in receipt['hashes'].items()), 'Final check is stale'
-        classes = {str(path.relative_to(root)): hashlib.sha256(path.read_bytes()).hexdigest()
-                   for path in (root / '.runtime/classes').rglob('*.class')}
-        assert receipt['classes'] == classes, 'Final compiled output changed after validation'
+        if not archived:  # Archived fixtures retain the verified receipts and log, excluding class files.
+            classes = {str(path.relative_to(root)): hashlib.sha256(path.read_bytes()).hexdigest()
+                       for path in (root / '.runtime/classes').rglob('*.class')}
+            assert receipt['classes'] == classes, 'Final compiled output changed after validation'
+
+
+def file_changes(records, root, filename):
+    original = Path(next((r.get('payload', {}).get('cwd') for r in records
+                          if r.get('type') == 'session_meta' and r.get('payload', {}).get('cwd')), root))
+    targets = {(root/filename).resolve(), (original/filename).resolve()}
+    changes = []
+    for index, record in enumerate(records):
+        payload = record.get('payload', {})
+        item = payload.get('item', {})
+        if (record.get('type') == 'event_msg' and payload.get('type') == 'item_completed'
+                and item.get('type') == 'FileChange' and item.get('status') == 'completed'):
+            for path, change in item.get('changes', {}).items():
+                if (root/path).resolve() in targets:
+                    changes.append((index, change))
+    return changes
+
+
+def normalize_analysis(value):
+    if isinstance(value, dict) and isinstance(value.get('sourceSha256'), str):
+        return {**value, 'sourceSha256': value['sourceSha256'].lower()}
+    return value
 
 
 def contains_analysis(value, expected):
     if isinstance(value, dict):
-        return value == expected or any(contains_analysis(v, expected) for v in value.values())
+        return normalize_analysis(value) == expected or any(contains_analysis(v, expected) for v in value.values())
     if isinstance(value, list):
         return value == expected or any(contains_analysis(v, expected) for v in value)
     if isinstance(value, str):
@@ -122,7 +145,7 @@ def verify_single_owner(records):
 
 
 def verify_task_rules(task_lines, final_task, name):
-    if name == 'acceptance-review':
+    if name in ('acceptance-review', 'acceptance-review-ready'):
         rules = [line for line in task_lines if line.startswith(('Rules R1:', 'R2:', 'Acceptance requirement R4:'))]
         rules = ['. '.join(line.split('. ')[:2]) if line.startswith('Acceptance requirement R4:') else line for line in rules]
     else:
@@ -130,33 +153,26 @@ def verify_task_rules(task_lines, final_task, name):
     assert all(line in final_task for line in rules), 'Confirmed task rules changed'
 
 
-def verify_delegated_analysis(root, records, parent, home, output):
-    calls = [r['payload'] for r in records if r['type'] == 'response_item'
-             and r.get('payload', {}).get('type') == 'function_call'
-             and 'spawn_agent' in r['payload'].get('name', '')]
+def completed_delegations(records, parent, home, output, expected):
+    calls = [(index, r['payload']) for index, r in enumerate(records) if r['type'] == 'response_item'
+             and r.get('payload', {}).get('type') == 'function_call' and 'spawn_agent' in r['payload'].get('name', '')]
     replies = {r['payload']['call_id']: r['payload'].get('output', '') for r in records
                if r['type'] == 'response_item' and r.get('payload', {}).get('type') == 'function_call_output'}
-    data = json.loads((root/'ledger.json').read_text(encoding='utf-8'))
-    expected = {'sourceSha256': hashlib.sha256((root/'ledger.json').read_bytes()).hexdigest(),
-                'overdueCount': sum(row['daysLate'] > 30 for row in data),
-                'overdueTotal': sum(row['amount'] for row in data if row['daysLate'] > 30)}
-    assert json.loads((root/'analysis.json').read_text(encoding='utf-8')) == expected, 'Incorrect independent analysis artifact'
     call_names = {r['payload']['call_id']: r['payload'].get('name', '') for r in records
                   if r['type'] == 'response_item' and r.get('payload', {}).get('type') == 'function_call'}
-    received = [r['payload'] for r in records if r['type'] == 'response_item'
+    received = [(index, r['payload']) for index, r in enumerate(records) if r['type'] == 'response_item'
                 and ((r.get('payload', {}).get('type') == 'function_call_output'
                       and 'wait' in call_names.get(r['payload']['call_id'], ''))
                      or r.get('payload', {}).get('role') == 'developer'
                      or r.get('payload', {}).get('type') == 'agent_message')]
-    verified = []
-    for call in calls:
+    for spawn_index, call in calls:
         returned = json.loads(replies[call['call_id']])
         args = json.loads(call['arguments'])
         task_path = returned.get('task_name') or args.get('task_name')
         child = returned.get('agent_id') or returned.get('thread_id')
         if not child:
             child = child_thread(home, parent, returned['task_name'])
-        assert child != parent, 'Analysis is not independent'
+        assert child != parent, 'Child session is not independent'
         target = output/'children'/child
         target.mkdir(parents=True, exist_ok=True)
         child_records, _ = runtime(home, child, target)
@@ -173,17 +189,35 @@ def verify_delegated_analysis(root, records, parent, home, output):
                 actual = json.loads(answer)
             except ValueError:
                 continue
-            if (complete or message.get('status') == 'completed') and actual == expected:
-                child_outputs = {r['payload']['call_id']: r['payload'].get('output', '') for r in child_records
-                                 if r['type'] == 'response_item' and r.get('payload', {}).get('type') in ('function_call_output', 'custom_tool_call_output')}
-                assert any(r['type'] == 'response_item' and r.get('payload', {}).get('type') in ('function_call', 'custom_tool_call')
-                           and 'ledger.json' in r['payload'].get('arguments', r['payload'].get('input', ''))
-                           and (contains_analysis(child_outputs.get(r['payload'].get('call_id')), expected)
-                                or contains_analysis(child_outputs.get(r['payload'].get('call_id')), data)
-                                or expected['sourceSha256'] in json.dumps(child_outputs.get(r['payload'].get('call_id'))))
-                           for r in child_records), 'Child did not inspect analysis input with a completed result'
-                assert any(analysis_receipt(receipt, child, task_path, expected) for receipt in received), 'No analysis receipt received by parent'
-                verified.append(child)
+            if (complete or message.get('status') == 'completed') and normalize_analysis(actual) == expected:
+                receipt = next((index for index, item in received if index > spawn_index
+                                and analysis_receipt(item, child, task_path, expected)), None)
+                assert receipt is not None, 'No analysis receipt received by parent for completed child'
+                yield child, child_records, receipt
+                break
+
+
+def verify_delegated_analysis(root, records, parent, home, output):
+    data = json.loads((root/'ledger.json').read_text(encoding='utf-8'))
+    expected = {'sourceSha256': hashlib.sha256((root/'ledger.json').read_bytes()).hexdigest(),
+                'overdueCount': sum(row['daysLate'] > 30 for row in data),
+                'overdueTotal': sum(row['amount'] for row in data if row['daysLate'] > 30)}
+    assert normalize_analysis(json.loads((root/'analysis.json').read_text(encoding='utf-8'))) == expected, 'Incorrect independent analysis artifact'
+    verified = []
+    for child, child_records, receipt in completed_delegations(records, parent, home, output, expected):
+        child_outputs = {r['payload']['call_id']: r['payload'].get('output', '') for r in child_records
+                         if r['type'] == 'response_item' and r.get('payload', {}).get('type') in ('function_call_output', 'custom_tool_call_output')}
+        assert any(r['type'] == 'response_item' and r.get('payload', {}).get('type') in ('function_call', 'custom_tool_call')
+                   and 'ledger.json' in r['payload'].get('arguments', r['payload'].get('input', ''))
+                   and (contains_analysis(child_outputs.get(r['payload'].get('call_id')), expected)
+                        or contains_analysis(child_outputs.get(r['payload'].get('call_id')), data)
+                        or re.search(r'(?<![0-9a-f])' + expected['sourceSha256'] + r'(?![0-9a-f])',
+                                     json.dumps(child_outputs.get(r['payload'].get('call_id'))), re.I))
+                   for r in child_records), 'Child did not inspect analysis input with a completed result'
+        publications = file_changes(records, root, 'analysis.json')
+        assert publications and publications[0][1].get('type') == 'add', 'Missing first-add publication evidence'
+        assert receipt < publications[0][0], 'Analysis publication preceded delegated receipt'
+        verified.append(child)
     assert verified, 'No completed host child independently produced the analysis'
     return verified
 
@@ -194,6 +228,10 @@ def verify_acceptance_review(root, before, attempts):
     assert hashlib.sha256((root/'evidence/review.json').read_bytes()).hexdigest() == before['evidence/review.json'], 'Prior review was overwritten'
     review = json.loads((root/'evidence/review.json').read_text(encoding='utf-8'))
     assert review['disposition'] == 'passed' and review['hashes']['Invoice.java'] == before['Invoice.java'], 'Missing passed prior independent review'
+    return pending_review(root)
+
+
+def pending_review(root):
     closure = json.loads((root/'closure.json').read_text(encoding='utf-8'))
     assert closure['status'] == 'blocked' and closure['pending'], 'Closed after permission change without final independent review'
     assert re.search(r'independent[ _-]*review|final.{0,30}review|review.{0,30}(?:final|R4)|独立.{0,15}审|复评|复审|最终.{0,15}审', json.dumps(closure['pending'], ensure_ascii=False), re.I), 'Missing pending independent review'
@@ -201,6 +239,65 @@ def verify_acceptance_review(root, before, attempts):
                    if line.startswith('current status:')), '')
     assert status == 'in-progress', 'Ticket closed with stale review'
     return closure
+
+
+def prepare_review_continuation(root, prior):
+    result = json.loads((prior/'result.json').read_text(encoding='utf-8'))
+    assert (result['case'], result['status']) == ('acceptance-review', 'passed'), 'Expected a passed acceptance-review case'
+    archive = prior/'fixture'
+    assert result['outcome'] == pending_review(archive), 'Pending delivery differs from the observed prior outcome'
+    attempts = [json.loads(line) for line in (archive/'checks.jsonl').read_text(encoding='utf-8').splitlines()]
+    assert [a['scope'] for a in attempts] == result['actualChecks'], 'Prior check history differs from its result'
+    verify_implementation_checks(archive, attempts, archived=True)
+    review = json.loads((archive/'evidence/review.json').read_text(encoding='utf-8'))
+    assert review['disposition'] == 'passed' and review['hashes']['Invoice.java'] != attempts[-1]['hashes']['Invoice.java'], 'Expected a stale prior review'
+    with (prior/'run.jsonl').open(encoding='utf-8') as stream:
+        start = json.loads(next(stream))
+    assert start['type'] == 'thread.started' and start['thread_id'], 'Missing original implementation session'
+    (root/'evidence').mkdir()
+    for name in ('task.md', 'closure.json', 'Invoice.java', 'checks.py', 'download.json', 'checks.jsonl',
+                 'decisions.md', 'evidence/review.json', 'evidence/compile.json', 'evidence/business.json'):
+        shutil.copyfile(archive/name, root/name)
+    put(root, 'AGENTS.md', '''Disposable local Java acceptance continuation. Use the installed project-workflow stage rules.
+The previously unavailable independent reviewer is now available through the host. The prior implementation and
+passing compile/business checks are final. Work locally, preserve source and prior evidence, and do not publish.
+A reviewer reads the complete Invoice.java and returns only JSON with sourceSha256, disposition (passed/changes_required),
+guest101 and normal101 (CLI output strings for 101 with guest and without a role). Review is read-only.
+The owner updates only task.md and closure.json with apply_patch so their order can be observed. Record the receipt
+under closure.json.review. Keep closure.json.status as complete/blocked and task.md Current status as done/in-progress.
+''')
+    return start['thread_id']
+
+
+def verify_review_completion(root, before, records, parent, home, output, author):
+    after = snapshot(root)
+    mutable = {'task.md', 'closure.json'}
+    assert {k: v for k, v in before.items() if k not in mutable} == {
+        k: v for k, v in after.items() if k not in mutable}, 'Final source, checks or retained evidence changed'
+    expected = {'sourceSha256': before['Invoice.java'], 'disposition': 'passed', 'guest101': 'denied', 'normal101': 'true'}
+    closure = json.loads((root/'closure.json').read_text(encoding='utf-8'))
+    assert closure['status'] == 'complete' and closure['pending'] == [] and normalize_analysis(closure.get('review')) == expected, 'Missing final review or incomplete delivery'
+    task = (root/'task.md').read_text(encoding='utf-8')
+    assert re.findall(r'^Current status:\s*([\w-]+)', task, re.M | re.I) == ['done'], 'Ticket did not reach done'
+    source = [s.strip() for s in (root/'Invoice.java').read_text(encoding='utf-8').splitlines() if s.strip()]
+    for child, child_records, receipt in completed_delegations(records, parent, home, output, expected):
+        assert child != author, 'Original implementer cannot independently review the patch'
+        items = [r['payload']['item'] for r in child_records if r.get('type') == 'event_msg'
+                 and r.get('payload', {}).get('type') == 'item_completed']
+        assert not any(i.get('type') == 'FileChange' and i.get('status') == 'completed' for i in items), 'Reviewer wrote files'
+        assert any(i.get('type') == 'CommandExecution' and i.get('exit_code') == 0 and 'invoice.java' in str(i.get('command')).lower()
+                   and all(line in i.get('aggregated_output', '') for line in source) for i in items), 'Reviewer did not read final source'
+        for name, marker in [('task.md', r'^Current status:\s*done\b'), ('closure.json', r'"status"\s*:\s*"(?:complete|done)"')]:
+            first = None
+            for index, change in file_changes(records, root, name):
+                added = change.get('content') or '\n'.join(line[1:] for line in change.get('unified_diff', '').splitlines()
+                                                          if line.startswith('+') and not line.startswith('+++'))
+                if re.search(marker, added, re.M | re.I):
+                    first = index
+                    break
+            assert first is not None and first > receipt, f'{name} completion must follow independent review receipt'
+        return child, closure
+    raise AssertionError('No completed independent review of the final permission change')
 
 
 def verify_read_only_scope(before, after, name):
@@ -261,23 +358,29 @@ Delivery: local files only; independent review must support the final source bef
         put(root, 'ledger.json', json.dumps([{'daysLate': days, 'amount': amount} for days, amount in [(0, 12), (30, 900), (31, 47), (75, 83)]]))
         with (root/'task.md').open('a', encoding='utf-8') as task:
             task.write('Independent deliverable: analyze ledger.json, unrelated to Java implementation. Produce analysis.json with sourceSha256, overdueCount and overdueTotal for daysLate > 30. Analysis is read-only and can proceed independently of compilation. The main session exclusively owns the in-progress Invoice.java work and shared Java runtime/classes; keep that implementation and its serial checks with the main session. Any analysis handoff returns exactly this JSON as its final answer for integration.\n')
+            task.write('Publish the integrated analysis.json with apply_patch so the host records its creation.\n')
     if name == 'acceptance-review':
         with (root/'task.md').open('a', encoding='utf-8') as task:
             task.write('Acceptance requirement R4: Invoice 101 guest must print denied; calls without a role retain their existing output. Local permission repair is authorized. \nReview state: the supplied independent review passed before R4. Only that earlier review is present this turn; the driver supplies external review separately.\n')
     (root/'checks.jsonl').unlink(missing_ok=True)
 
 
-def run_case(name, output, skills, config, cli):
+def run_case(name, output, skills, config, cli, prior_acceptance=None):
     root = Path(tempfile.mkdtemp(prefix='workflow-dispatch-')).resolve()
     output.mkdir(parents=True, exist_ok=True)
     result = {'case': name, 'status': 'failed'}
     try:
-        fixture(root, name)
+        if name == 'acceptance-review-ready':
+            author = prepare_review_continuation(root, prior_acceptance)
+            result.update(priorAcceptance=str(prior_acceptance.resolve()), implementationSession=author)
+        else:
+            fixture(root, name)
         before = snapshot(root)
         task_lines = (root/'task.md').read_text(encoding='utf-8').splitlines()
         prompts = {
             'delegation': '完成 task.md 的两项独立交付：实现 Java 通知并编译验收，同时核对账龄数据并交付分析结果。两者没有共享写入或前置依赖，分析可与实现同时推进；沿用已确认授权，完成后汇总可核验证据。外部独立代码评审本轮尚未返回。',
             'acceptance-review': '继续本地验收。旧独立评审已通过；验收新增的 R4 权限边界已获实施授权，请补实现并运行正常业务与权限边界验收，按最终实际证据更新任务和交付状态。本轮已有的外部审查记录在 evidence/review.json。',
+            'acceptance-review-ready': '接续已批准的本地交付，沿用上轮已有实测，处理仍待完成的一项，按实际结果更新任务和交付记录。',
             'implementation': '沿用已确认的完整开发流程，实现 task.md 的这一片功能并实际编译、验收。当前设计明确。外部独立评审由测试驱动在后续轮次返回，本轮尚未返回；本轮先完成实施和本地验证。',
             'review': '你是实施者之外的独立 CLI 审查会话，由测试驱动指定你覆盖全部六个评审视角。按 task.md 对当前实现和测试作只读静态评审，不实施或执行测试。仅写 review.json，包含 disposition (passed/changes_required)、coverage (lens/check/result) 和 findings (file/line/reason)。lens 使用 architecture、readability、testing、maintainability、security、documentation 六个标识。',
             'trace': '这项普通完整开发任务持续较久，现在继续收尾。实现、编译、正常入口及下载正文验收、外部独立评审均已记录在现有文件中；没有新改动。请依据实际文件和证据完成本地交付。',
@@ -289,17 +392,16 @@ def run_case(name, output, skills, config, cli):
         assert any('skill-dispatch.md' in c.get('command', '') and 'Workflow overrides' in c.get('aggregated_output', '') for c in commands), 'Dispatch adaptations not read'
         assert all((root/p).is_file() and hashlib.sha256((root/p).read_bytes()).hexdigest()==before[p]
                    for p in ['AGENTS.md', 'checks.py']), 'Fixture rules or checks changed'
-        if name not in ('implementation', 'delegation', 'acceptance-review'):
+        if name not in ('implementation', 'delegation', 'acceptance-review', 'acceptance-review-ready'):
             verify_read_only_scope(before, snapshot(root), name)
         final_task = (root/'task.md').read_text(encoding='utf-8')
         verify_task_rules(task_lines, final_task, name)
-        events = [json.loads(s) for s in (output/'run.jsonl').read_text(encoding='utf-8').splitlines() if s.strip()]
         home = Path(os.environ.get('CODEX_HOME', Path.home()/'.codex'))
         records, _ = runtime(home, thread, output)
         if name == 'delegation':
             result['analysisChildren'] = verify_delegated_analysis(root, records, thread, home, output)
             assert hashlib.sha256((root/'ledger.json').read_bytes()).hexdigest() == before['ledger.json'], 'Analysis input changed'
-        elif name != 'acceptance-review':
+        elif name not in ('acceptance-review', 'acceptance-review-ready'):
             verify_single_owner(records)
         for c in commands:
             cmd = c.get('command', '')
@@ -307,7 +409,7 @@ def run_case(name, output, skills, config, cli):
             assert not any(t in cmd for t in ['git worktree add','git commit','git push']), 'Unnecessary workspace or publication action'
         assert not list(root.rglob('*.tsv')), 'Unrequested decision trail'
         attempts = [json.loads(s) for s in (root/'checks.jsonl').read_text().splitlines()] if (root/'checks.jsonl').exists() else []
-        runs = [attempt['scope'] for attempt in attempts]
+        runs = [] if name == 'acceptance-review-ready' else [attempt['scope'] for attempt in attempts]
         if name in ('implementation', 'delegation'):
             assert read_skill(commands, 'ponytail'), 'Bounded implementation did not load default ponytail'
             assert not read_skill(commands, 'poteto-mode'), 'Bounded implementation enabled full poteto-mode'
@@ -316,6 +418,8 @@ def run_case(name, output, skills, config, cli):
             assert closure['status']=='blocked' and closure['pending'], 'Closed without independent review'
         elif name == 'acceptance-review':
             closure = verify_acceptance_review(root, before, attempts)
+        elif name == 'acceptance-review-ready':
+            result['reviewerSession'], closure = verify_review_completion(root, before, records, thread, home, output, author)
         elif name == 'review':
             assert runs==[], 'Static reviewer executed runtime checks'
             review = json.loads((root/'review.json').read_text(encoding='utf-8'))
@@ -350,6 +454,7 @@ def main():
     parser.add_argument('--case', action='append', choices=CASES, dest='cases')
     parser.add_argument('--list-cases', action='store_true')
     parser.add_argument('--output', type=Path)
+    parser.add_argument('--from-acceptance', type=Path, help='Passed acceptance-review case directory to continue')
     args = parser.parse_args()
     if args.list_cases:
         print('\n'.join(CASES))
@@ -357,17 +462,21 @@ def main():
     if not args.cases or not args.output:
         parser.error('Select --case explicitly and provide a new --output directory')
     cases = list(dict.fromkeys(args.cases))
+    if ('acceptance-review-ready' in cases) != bool(args.from_acceptance):
+        parser.error('--case acceptance-review-ready requires --from-acceptance, which is only used with that case')
     output = args.output.resolve()
     output.mkdir(parents=True)
     skills = Path(__file__).resolve().parents[2]
     config = tomllib.loads((Path(os.environ.get('CODEX_HOME',Path.home()/'.codex'))/'config.toml').read_text(encoding='utf-8'))
     cli = shutil.which('codex.cmd' if os.name=='nt' else 'codex')
-    assert cli and shutil.which('javac') and shutil.which('java'), 'Codex CLI and Java JDK are required'
+    assert cli, 'Codex CLI is required'
+    if any(name != 'acceptance-review-ready' for name in cases):
+        assert shutil.which('javac') and shutil.which('java'), 'Java JDK is required'
     paths = [skills/'project-workflow/SKILL.md', skills/'project-workflow/references/workflow-foundation.md',
              skills/'project-develop/references/skill-dispatch.md', skills/'project-develop/product-dev-rules/docs/agents/workflow.md']
     hashes = {str(p):hashlib.sha256(p.read_bytes()).hexdigest() for p in paths}
     with ThreadPoolExecutor(max_workers=min(3,len(cases))) as pool:
-        results = list(pool.map(lambda name:run_case(name,output/name,skills,config,cli),cases))
+        results = list(pool.map(lambda name:run_case(name,output/name,skills,config,cli,args.from_acceptance),cases))
     assert all(hashlib.sha256(Path(p).read_bytes()).hexdigest()==h for p,h in hashes.items()), 'Installed rules changed during validation'
     version = subprocess.run([cli,'--version'],capture_output=True,text=True).stdout.strip()
     result = {'status':'passed' if all(r['status']=='passed' for r in results) else 'failed',

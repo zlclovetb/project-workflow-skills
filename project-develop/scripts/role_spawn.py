@@ -110,18 +110,45 @@ def denial(event):
     return None
 
 
+def registered_project(cwd, project_list):
+    if not isinstance(cwd, str) or not Path(cwd).is_absolute():
+        return False
+    entries = json.loads(project_list.read_text(encoding='utf-8'))
+    if not isinstance(entries, list) or any(not isinstance(path, str) or not Path(path).is_absolute() for path in entries):
+        raise ValueError('Expected a JSON array of absolute project paths')
+    roots = {Path(path).resolve() for path in entries}
+    current = Path(cwd).resolve()
+    for path in (current, *current.parents):
+        if path in roots:
+            return True
+        if (path / '.git').exists():
+            return False
+    return False
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument('role', nargs='?')
-    mode.add_argument('--matcher', action='store_true', help='print the Codex PreToolUse matcher for project registration')
+    mode.add_argument('--matcher', action='store_true', help='print the Codex PreToolUse matcher')
     mode.add_argument('--hook', action='store_true', help='check one Codex PreToolUse event on stdin')
+    parser.add_argument('--project-list', type=Path, help='with --hook, apply only within project roots in this JSON list')
     args = parser.parse_args()
+    if args.project_list is not None and not args.hook:
+        parser.error('--project-list requires --hook')
     if args.matcher:
         print(SPAWN_MATCHER)
     elif args.hook:
         try:
-            reason = denial(json.load(sys.stdin.buffer))
+            event = json.load(sys.stdin.buffer)
+            if args.project_list is not None:
+                try:
+                    if not registered_project(event.get('cwd'), args.project_list):
+                        return
+                except (ValueError, OSError, RuntimeError) as error:
+                    print(json.dumps({'systemMessage': f'Could not read workflow role project scope: {error}'}))
+                    return
+            reason = denial(event)
         except (ValueError, TypeError, KeyError, OSError, AttributeError, StopIteration, sqlite3.Error):
             reason = 'Could not verify workflow role settings or their override. Check the configuration and spawn arguments.'
         if reason:

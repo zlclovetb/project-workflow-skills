@@ -99,3 +99,38 @@ class SpawnGuardContracts(unittest.TestCase):
         self.assertIsNone(denial({**self.event, 'tool_name': 'exec_command'}))
         self.assertIsNone(denial({**self.event, 'hook_event_name': 'PostToolUse'}))
         self.assertIsNone(re.search(matcher, 'exec_command'))
+
+    def test_user_hook_only_guards_registered_checkout(self):
+        cli = [sys.executable, '-B', str(Path(__file__).with_name('role_spawn.py')), '--hook']
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            enabled, sibling = root / 'SSE', root / 'SSE-other'
+            nested = enabled / 'vendor/project'
+            (enabled / '.git').mkdir(parents=True)
+            (nested / '.git').mkdir(parents=True)
+            (enabled / 'module').mkdir()
+            sibling.mkdir()
+            registry = root / 'scope.json'
+            registry.write_text(json.dumps([str(enabled)]), encoding='utf-8')
+            args = {**configured_settings('architect'), 'task_name': 'workflow_architect__review',
+                    'message': 'opaque encrypted handoff'}
+
+            def run(cwd, arguments, project_list=registry):
+                event = {**self.event, 'cwd': str(cwd), 'tool_input': arguments}
+                return subprocess.check_output([*cli, '--project-list', str(project_list)],
+                                               input=json.dumps(event), text=True)
+
+            for change in (dict(model='gpt-6.2-sol'), dict(reasoning_effort='xhigh')):
+                wrong = {**args, **change}
+                for cwd in (enabled, enabled / 'module'):
+                    with self.subTest(cwd=cwd, change=change):
+                        self.assertEqual(json.loads(run(cwd, wrong))['hookSpecificOutput']['permissionDecision'], 'deny')
+                for cwd in (sibling, nested, Path('relative')):
+                    self.assertEqual(run(cwd, wrong), '')
+            self.assertEqual(run(enabled, args), '')
+            self.assertEqual(run(sibling, self.args), '')
+            registry.write_text(json.dumps([str(enabled), str(sibling)]), encoding='utf-8')
+            self.assertEqual(json.loads(run(sibling, self.args))['hookSpecificOutput']['permissionDecision'], 'deny')
+            self.assertIn('systemMessage', json.loads(run(sibling, self.args, root / 'missing.json')))
+            registry.write_text(json.dumps(['relative']), encoding='utf-8')
+            self.assertNotIn('hookSpecificOutput', json.loads(run(sibling, self.args)))

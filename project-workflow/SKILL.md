@@ -13,7 +13,7 @@ description: "Task router and rule adapter: default to ponytail full, use focuse
 
 | 目标 | 执行入口 |
 | --- | --- |
-| 首次初始化项目工作流 | 按[架构知识维护](../project-develop/references/architecture-docs.md#first-initialization)生成有源码依据的系统概览和导航，同时按[测试工作区初始化](../project-develop/references/verification-assets.md#first-initialization)创建或补齐项目测试目录、共享产物目录和运行说明；已有内容只补缺失，不覆盖用例或配置。 |
+| 首次初始化项目工作流 | 按[架构知识维护](../project-develop/references/architecture-docs.md#first-initialization)生成有源码依据的系统概览和导航，同时按[测试工作区初始化](../project-develop/references/verification-assets.md#first-initialization)创建或补齐项目测试目录、共享产物目录和运行说明；已有内容只补缺失，不覆盖用例或配置。 Codex 的派发检查按[用户级钩子](../project-develop/product-dev-rules/docs/agents/roles.md#codex-用户级派发检查)登记项目，首次注册时完成信任。 |
 | 问答、只读调查或审计 | 按需完成，只读范围不进入实施或发布。 |
 | 明确、局部、可逆的小改动 | 复述后依确认窗口结果修改并做必要验证，无须另外生成规格或拆票。 |
 | 范围清楚的功能、修复、重构、评审或验收 | ponytail full 直接推进；存在专项需求时只加载相应 pstack 技能，不顺带启用完整模式。 |

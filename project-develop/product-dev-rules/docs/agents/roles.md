@@ -35,11 +35,19 @@ architect 保持只读并指出需更新的文档事实；实施者/主会话随
 
 普通委派和最终复评的验收同时核对派发参数及子会话 `turn_context` 中生效的模型和强度。缺少任一证据时该项保持待验。同一份宿主记录可离线复用。
 
-Codex 项目可在本地 `.codex/hooks.json` 为 `PreToolUse` 注册同步命令。将 `role_spawn.py --matcher` 的输出填入 `matcher`（包括桌面版的 `collaborationspawn_agent`），执行 `python -I -B "<已安装的 project-develop>/scripts/role_spawn.py" --hook`。在 Codex 的 Hooks 界面核对来源及信任状态。该钩子在创建子会话前核对显式参数和声明角色的配置。桌面版加密任务说明时，钩子从任务名前缀读取角色，要求使用该角色的配置。可读取任务说明时，任务名和消息声明的角色须一致。用户明确覆盖某个值时，在消息第二行用 `User override: ` 引述本次授权的用户原文，写明所改模型或强度；消息可读取且数值不匹配时，钩子才核对原会话。主会话负责判断授权含义和有效范围。
-
 当前 architect 默认 Sol/high；其职责是设计或独立审查，不代表自动使用 Astra。主会话仍负责汇总证据和交付，不把日常检查交给长期设计顾问。
 
 main_session_preference 记录主会话建议。当前会话模型由宿主选择，读取技能后核对实际选中项；该建议不自动改写客户端配置。
+
+## Codex 用户级派发检查
+
+在当前 Codex 配置目录的 `hooks.json` 只注册一条同步 `PreToolUse` 钩子。配置目录取 `CODEX_HOME`，未设置时取用户目录下的 `.codex`。用 `role_spawn.py --matcher` 生成 matcher。命令使用本机 Python 和已安装脚本的绝对路径，形如 `python -I -B "<已安装的 project-develop>/scripts/role_spawn.py" --hook --project-list "<Codex 配置目录>/workflow-role-projects.json"`。合并到现有配置时保留其他钩子。
+
+首次初始化项目工作流时，登记本次授权启用检查的项目，把项目根目录的绝对路径写入 `workflow-role-projects.json` 的 JSON 数组。第一次注册用户级钩子时，请用户在 Codex 的 Hooks 界面信任这一条，读回已启用且已信任后再验收。后续项目按需向同一数组追加根目录，沿用已经信任的钩子定义。各检出目录分别登记。登记项目的普通子目录跟随项目，独立嵌套 Git 仓库按自己的根目录判断。
+
+从已有项目级钩子迁移时，先信任并验证用户级钩子，再移除旧注册项，避免重复运行。项目不在清单时，此钩子直接放行其子 agent 派发。
+
+钩子在创建子会话前核对角色配置和显式模型、推理档位及独立上下文。桌面版加密任务说明时，从任务名前缀读取角色。可读取任务说明时，任务名和消息声明的角色须一致。显式覆盖按授权处理，在消息第二行以 `User override: ` 引述实际用户原文。钩子仅在能读取正文、且数值与配置不同时核对原会话。主会话负责判断授权含义和有效范围。
 
 ## 协作边界
 

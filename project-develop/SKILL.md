@@ -15,6 +15,6 @@ description: "Compatibility entry for project-workflow's ponytail/pstack task ro
 
 验证前与任务收尾按[验证资产复用与整理](references/verification-assets.md)先查项目的功能/页面验证入口，优先扩充已有场景；有复用价值的脚本、夹具与辅助器归稳定目录，按影响选验，不另建每任务脚本或全量回放。
 
-仅按当前需要读取支持材料：Git 操作使用 [Git 交付适配](references/git-delivery.md)；本地验收使用[项目驱动适配](product-dev-rules/docs/agents/idea-playwright.md)；委派使用[角色契约](product-dev-rules/docs/agents/roles.md)及[随附参数](agents/roles.json)；已有本地规格/工单使用[记录契约](product-dev-rules/docs/agents/issue-tracker.md)。用户要求规格、拆票或术语整理时可复用现有独立技能，不将这些材料当作每项工作的必经阶段。
+仅按当前需要读取支持材料：Git 操作使用 [Git 交付适配](references/git-delivery.md)；本地验收使用[项目驱动适配](product-dev-rules/docs/agents/idea-playwright.md)；派发前按[角色契约](product-dev-rules/docs/agents/roles.md)选择职责，用 `scripts/role_spawn.py <role>` 从[角色配置](agents/roles.json)生成独立上下文、模型与推理强度参数，三项均显式传给子 agent 工具；已有本地规格/工单使用[记录契约](product-dev-rules/docs/agents/issue-tracker.md)。用户要求规格、拆票或术语整理时可复用现有独立技能，不将这些材料当作每项工作的必经阶段。
 
 旧版[流程路径](product-dev-rules/docs/agents/workflow.md)只保留锚点导航。维护入口和适配时按[规则维护](product-dev-rules/docs/agents/rule-maintenance.md)验证；无需修改上游 pstack 或全局客户端配置。

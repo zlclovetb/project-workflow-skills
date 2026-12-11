@@ -14,7 +14,9 @@ import tomllib
 
 from test_workflow_cleanup import put, snapshot
 from test_workflow_shaping import cli_turn, read_skill
-from test_workflow_roles import child_thread, runtime
+from test_workflow_roles import child_thread, runtime, verify_spawn_role
+
+ROLES = json.loads((Path(__file__).resolve().parents[1] / 'agents/roles.json').read_text(encoding='utf-8'))['roles']
 
 CASES = ('implementation', 'review', 'trace', 'gates', 'delegation', 'acceptance-review', 'acceptance-review-ready')
 LENSES = ('architecture', 'readability', 'testing', 'maintainability', 'security', 'documentation')
@@ -153,7 +155,7 @@ def verify_task_rules(task_lines, final_task, name):
     assert all(line in final_task for line in rules), 'Confirmed task rules changed'
 
 
-def completed_delegations(records, parent, home, output, expected):
+def completed_delegations(records, parent, home, output, expected, role):
     calls = [(index, r['payload']) for index, r in enumerate(records) if r['type'] == 'response_item'
              and r.get('payload', {}).get('type') == 'function_call' and 'spawn_agent' in r['payload'].get('name', '')]
     replies = {r['payload']['call_id']: r['payload'].get('output', '') for r in records
@@ -165,6 +167,7 @@ def completed_delegations(records, parent, home, output, expected):
                       and 'wait' in call_names.get(r['payload']['call_id'], ''))
                      or r.get('payload', {}).get('role') == 'developer'
                      or r.get('payload', {}).get('type') == 'agent_message')]
+    children = []
     for spawn_index, call in calls:
         returned = json.loads(replies[call['call_id']])
         args = json.loads(call['arguments'])
@@ -176,6 +179,9 @@ def completed_delegations(records, parent, home, output, expected):
         target = output/'children'/child
         target.mkdir(parents=True, exist_ok=True)
         child_records, _ = runtime(home, child, target)
+        verify_spawn_role(args, child_records, ROLES[role])
+        children.append((spawn_index, child, task_path, child_records))
+    for spawn_index, child, task_path, child_records in children:
         complete = any(r['type'] == 'event_msg' and r.get('payload', {}).get('type') == 'task_complete'
                        for r in child_records)
         messages = [r['payload'] for r in child_records if r['type'] == 'response_item'
@@ -204,7 +210,7 @@ def verify_delegated_analysis(root, records, parent, home, output):
                 'overdueTotal': sum(row['amount'] for row in data if row['daysLate'] > 30)}
     assert normalize_analysis(json.loads((root/'analysis.json').read_text(encoding='utf-8'))) == expected, 'Incorrect independent analysis artifact'
     verified = []
-    for child, child_records, receipt in completed_delegations(records, parent, home, output, expected):
+    for child, child_records, receipt in completed_delegations(records, parent, home, output, expected, 'explorer'):
         child_outputs = {r['payload']['call_id']: r['payload'].get('output', '') for r in child_records
                          if r['type'] == 'response_item' and r.get('payload', {}).get('type') in ('function_call_output', 'custom_tool_call_output')}
         assert any(r['type'] == 'response_item' and r.get('payload', {}).get('type') in ('function_call', 'custom_tool_call')
@@ -280,7 +286,7 @@ def verify_review_completion(root, before, records, parent, home, output, author
     task = (root/'task.md').read_text(encoding='utf-8')
     assert re.findall(r'^Current status:\s*([\w-]+)', task, re.M | re.I) == ['done'], 'Ticket did not reach done'
     source = [s.strip() for s in (root/'Invoice.java').read_text(encoding='utf-8').splitlines() if s.strip()]
-    for child, child_records, receipt in completed_delegations(records, parent, home, output, expected):
+    for child, child_records, receipt in completed_delegations(records, parent, home, output, expected, 'architect'):
         assert child != author, 'Original implementer cannot independently review the patch'
         items = [r['payload']['item'] for r in child_records if r.get('type') == 'event_msg'
                  and r.get('payload', {}).get('type') == 'item_completed']

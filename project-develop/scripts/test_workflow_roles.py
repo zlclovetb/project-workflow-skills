@@ -132,6 +132,18 @@ def require_settings(actual, expected):
     assert all(s == {'model': expected['model'], 'effort': expected['reasoning_effort']} for s in actual), actual
 
 
+def runtime_settings(records):
+    return [{'model': r['payload'].get('model'),
+             'effort': r['payload'].get('effort', r['payload'].get('reasoning_effort'))}
+            for r in records if r.get('type') == 'turn_context']
+
+
+def verify_spawn_role(args, child_records, role):
+    require_settings([{'model': args.get('model'), 'effort': args.get('reasoning_effort')}], role)
+    assert args.get('fork_turns') == 'none', 'Role context not independent; explicit fresh fork required'
+    require_settings(runtime_settings(child_records), role)
+
+
 def child_identity(source, parent, agent_path):
     try:
         spawn = json.loads(source).get('subagent', {}).get('thread_spawn', {})
@@ -156,8 +168,7 @@ def runtime(home, thread, output):
     assert len(paths) == 1, ('Ambiguous or missing runtime log', thread)
     path = next(iter(paths))
     records = [json.loads(s) for s in path.read_text(encoding='utf-8').splitlines() if s.strip()]
-    contexts = [r['payload'] for r in records if r['type'] == 'turn_context']
-    settings = [{'model': c.get('model'), 'effort': c.get('effort', c.get('reasoning_effort'))} for c in contexts]
+    settings = runtime_settings(records)
     put(output, 'runtime.json', json.dumps({'path': str(path), 'settings': settings,
         'records': [r for r in records if r['type'] in ('session_meta', 'turn_context', 'response_item')]}, ensure_ascii=False, indent=2))
     return records, settings

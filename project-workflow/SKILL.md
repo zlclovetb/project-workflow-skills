@@ -9,6 +9,8 @@ description: "Task router and rule adapter: default to ponytail full, use focuse
 
 先读项目 AGENTS.md 及本次需要的规程。新的交付需求先按[需求复述与确认](../project-develop/references/skill-dispatch.md#requirement-readback)给用户纠正的机会，再进入相应阶段。已有确认、记录、证据和授权继续沿用。
 
+准备派发子 agent 时，先按职责从[角色配置](../project-develop/agents/roles.json)取值。运行 `python <project-develop>/scripts/role_spawn.py <role>` 生成 `spawn_agent` 调用模板。将模板的 `fork_turns`、`model`、`reasoning_effort` 作为工具顶层参数，并在消息的角色行之后追加任务说明。独立评审使用 `architect`，用户明确指定的设置在其授权范围内优先。
+
 | 目标 | 执行入口 |
 | --- | --- |
 | 首次初始化项目工作流 | 按[架构知识维护](../project-develop/references/architecture-docs.md#first-initialization)生成有源码依据的系统概览和导航，同时按[测试工作区初始化](../project-develop/references/verification-assets.md#first-initialization)创建或补齐项目测试目录、共享产物目录和运行说明；已有内容只补缺失，不覆盖用例或配置。 |

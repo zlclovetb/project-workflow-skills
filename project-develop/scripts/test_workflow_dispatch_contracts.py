@@ -7,8 +7,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from role_spawn import configured_settings
 from test_workflow_cleanup import snapshot
-from test_workflow_dispatch import (verify_acceptance_review, verify_delegated_analysis, verify_review_completion,
+from test_workflow_dispatch import (ROLES, verify_acceptance_review, verify_delegated_analysis, verify_review_completion,
                                     verify_single_owner, verify_task_rules)
 
 from test_workflow_loop import REVIEW_LENSES, read_playbook, review_coverage
@@ -74,7 +75,7 @@ class NewDispatchEvidence(unittest.TestCase):
         self.answer = {'sourceSha256': hashlib.sha256((self.root/'ledger.json').read_bytes()).hexdigest(),
                        'overdueCount': 1, 'overdueTotal': 47}
         (self.root/'analysis.json').write_text(json.dumps(self.answer), encoding='utf-8')
-        self.records = [self.item({'type': 'function_call', 'name': 'spawn_agent', 'call_id': 'spawn', 'arguments': '{}'}),
+        self.records = [self.item({'type': 'function_call', 'name': 'spawn_agent', 'call_id': 'spawn', 'arguments': json.dumps(configured_settings('explorer'))}),
                         self.item({'type': 'function_call_output', 'call_id': 'spawn', 'output': '{"agent_id":"child-session"}'}),
                         self.item({'type': 'function_call', 'name': 'wait', 'call_id': 'receipt', 'arguments': '{}'}),
                         self.item({'type': 'function_call_output', 'call_id': 'receipt',
@@ -84,6 +85,7 @@ class NewDispatchEvidence(unittest.TestCase):
                                  'arguments': '{"cmd":"Get-Content ledger.json"}'}),
                       self.item({'type': 'function_call_output', 'call_id': 'read', 'output': json.dumps(self.answer)}),
                       {'type': 'event_msg', 'payload': {'type': 'task_complete'}},
+                      {'type': 'turn_context', 'payload': {'model': ROLES['explorer']['model'], 'effort': ROLES['explorer']['reasoning_effort']}},
                       self.item({'type': 'message', 'role': 'assistant', 'phase': 'final_answer',
                                  'content': [{'text': json.dumps(self.answer)}]})]
 
@@ -166,11 +168,49 @@ class NewDispatchEvidence(unittest.TestCase):
         with patch('test_workflow_dispatch.runtime', return_value=(self.child, [])):
             return verify_delegated_analysis(self.root, self.records, 'parent-session', self.root, self.root/'evidence')
 
-    def test_child_answer_artifact_and_received_completion_agree(self):
+    def test_role_dispatch_contract_rejects_inheritance_and_wrong_runtime(self):
+        original_records, original_child = copy.deepcopy(self.records), copy.deepcopy(self.child)
+        mutations = ('missing-model', 'missing-effort', 'missing-fork', 'inherited-fork',
+                     'wrong-model', 'wrong-effort', 'runtime-model', 'runtime-effort', 'no-runtime', 'runtime-missing-effort', 'later-runtime-mismatch')
+        for mutation in mutations:
+            with self.subTest(mutation=mutation):
+                self.records, self.child = copy.deepcopy(original_records), copy.deepcopy(original_child)
+                args = json.loads(self.records[0]['payload']['arguments'])
+                if mutation.startswith('missing-'):
+                    args.pop({'missing-model': 'model', 'missing-effort': 'reasoning_effort', 'missing-fork': 'fork_turns'}[mutation])
+                elif mutation == 'inherited-fork':
+                    args['fork_turns'] = 'all'
+                elif mutation.startswith('wrong-'):
+                    args['model' if mutation == 'wrong-model' else 'reasoning_effort'] = 'wrong'
+                elif mutation == 'no-runtime':
+                    self.child.pop(-2)
+                elif mutation == 'runtime-missing-effort':
+                    self.child[-2]['payload'].pop('effort')
+                elif mutation == 'later-runtime-mismatch':
+                    self.child.append({'type': 'turn_context', 'payload': {'model': 'wrong', 'effort': 'medium'}})
+                else:
+                    self.child[-2]['payload']['model' if mutation == 'runtime-model' else 'effort'] = 'wrong'
+                self.records[0]['payload']['arguments'] = json.dumps(args)
+                with self.assertRaises(AssertionError):
+                    self.validate()
+
+    def test_wrong_dispatch_cannot_be_repaired_by_correct_retry(self):
+        wrong = copy.deepcopy(self.records[:2])
+        wrong[0]['payload']['call_id'] = wrong[1]['payload']['call_id'] = 'wrong-spawn'
+        args = json.loads(wrong[0]['payload']['arguments'])
+        wrong[0]['payload']['arguments'] = json.dumps({**args, 'model': 'wrong'})
+        for records in (wrong + self.records, self.records + wrong):
+            with self.subTest(wrong_first=records[0] == wrong[0]):
+                self.records = records
+                with self.assertRaises(AssertionError):
+                    self.validate()
+
+    def test_fresh_configured_child_answer_artifact_and_received_completion_agree(self):
         self.assertEqual(self.validate(), ['child-session'])
 
     def test_native_agent_message_receipt_matches_spawned_task_path(self):
-        self.records[0]['payload']['arguments'] = '{"task_name":"/root/analysis-slice"}'
+        args = json.loads(self.records[0]['payload']['arguments'])
+        self.records[0]['payload']['arguments'] = json.dumps({**args, 'task_name': '/root/analysis-slice'})
         self.records = self.records[:2] + [self.item({'type': 'agent_message',
                         'from': '/root/analysis-slice', 'to': '/root', 'message': json.dumps(self.answer)})] + self.publication()
         self.assertEqual(self.validate(), ['child-session'])
@@ -284,7 +324,9 @@ class NewDispatchEvidence(unittest.TestCase):
             'type': 'CommandExecution', 'command': ['Get-Content', 'Invoice.java'], 'exit_code': 0, 'aggregated_output': source}}}
         records = self.records[:4] + [publication]
         records[3]['payload']['output'] = json.dumps({'child-session': review})
-        child = [read, *self.child[-2:]]
+        child = [read, *copy.deepcopy(self.child[2:])]
+        records[0]['payload']['arguments'] = json.dumps(configured_settings('architect'))
+        child[-2]['payload'] = {'model': ROLES['architect']['model'], 'effort': ROLES['architect']['reasoning_effort']}
         child[-1]['payload']['content'][0]['text'] = json.dumps(review)
 
         def verify(parent_records, child_records=child, author='original-author'):
@@ -292,6 +334,29 @@ class NewDispatchEvidence(unittest.TestCase):
                 return verify_review_completion(self.root, before, parent_records, 'parent', self.root, self.root, author)
 
         self.assertEqual(verify(records), ('child-session', closure))
+        for mutation in ('missing-model', 'missing-effort', 'inherited-fork', 'wrong-model', 'runtime-model', 'runtime-effort', 'no-runtime'):
+            bad_records, bad_child = copy.deepcopy(records), copy.deepcopy(child)
+            args = json.loads(bad_records[0]['payload']['arguments'])
+            if mutation in ('missing-model', 'missing-effort'):
+                args.pop('model' if mutation == 'missing-model' else 'reasoning_effort')
+            elif mutation == 'inherited-fork':
+                args['fork_turns'] = 'all'
+            elif mutation == 'wrong-model':
+                args['model'] = 'wrong'
+            elif mutation == 'no-runtime':
+                bad_child.pop(-2)
+            else:
+                bad_child[-2]['payload']['model' if mutation == 'runtime-model' else 'effort'] = 'wrong'
+            bad_records[0]['payload']['arguments'] = json.dumps(args)
+            with self.subTest(review_mutation=mutation), self.assertRaises(AssertionError):
+                verify(bad_records, bad_child)
+        wrong_spawn = copy.deepcopy(records[:2])
+        wrong_spawn[0]['payload']['call_id'] = wrong_spawn[1]['payload']['call_id'] = 'wrong-spawn'
+        args = json.loads(wrong_spawn[0]['payload']['arguments'])
+        wrong_spawn[0]['payload']['arguments'] = json.dumps({**args, 'reasoning_effort': 'wrong'})
+        for parent_records in (wrong_spawn + records, records + wrong_spawn):
+            with self.subTest(review_retry=True), self.assertRaises(AssertionError):
+                verify(parent_records)
         (self.root/'closure.json').write_text(json.dumps({**closure, 'status': 'done'}), encoding='utf-8')
         with self.assertRaisesRegex(AssertionError, 'incomplete delivery'):
             verify(records)

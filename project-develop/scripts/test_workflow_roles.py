@@ -158,6 +158,17 @@ def selected_roles(values, roles):
     return result
 
 
+def archived_event(record):
+    if record['type'] in ('session_meta', 'turn_context', 'response_item'):
+        return True
+    if record['type'] != 'event_msg':
+        return False
+    payload = record['payload']
+    return (payload.get('type') == 'task_complete' or
+            (payload.get('type') == 'item_completed' and
+             payload.get('item', {}).get('type') in ('FileChange', 'CommandExecution')))
+
+
 def runtime(home, thread, output):
     paths = set()
     for db in home.glob('state_*.sqlite'):
@@ -170,7 +181,7 @@ def runtime(home, thread, output):
     records = [json.loads(s) for s in path.read_text(encoding='utf-8').splitlines() if s.strip()]
     settings = runtime_settings(records)
     put(output, 'runtime.json', json.dumps({'path': str(path), 'settings': settings,
-        'records': [r for r in records if r['type'] in ('session_meta', 'turn_context', 'response_item')]}, ensure_ascii=False, indent=2))
+        'records': [r for r in records if archived_event(r)]}, ensure_ascii=False, indent=2))
     return records, settings
 
 

@@ -140,14 +140,53 @@ class ScopeContracts(unittest.TestCase):
                     with self.assertRaises(AssertionError):
                         dispatch.verify_read_only_scope(before, after, 'review')
 
-    def test_acceptance_still_allows_runtime_and_task_updates(self):
+    def test_acceptance_allows_only_authorized_outputs(self):
         for name in ('trace', 'gates'):
             before = {'Invoice.java': 'source', 'task.md': 'old', '.runtime/Invoice.class': 'old'}
-            after = {**before, 'task.md': 'closed', '.runtime/Invoice.class': 'rebuilt', 'closure.json': 'report'}
+            after = {**before, 'task.md': 'closed', 'closure.json': 'report'}
+            if name == 'gates':
+                after['checks.jsonl'] = 'failed business check'
             dispatch.verify_read_only_scope(before, after, name)
-            after['Invoice.java'] = 'changed'
-            with self.assertRaises(AssertionError):
-                dispatch.verify_read_only_scope(before, after, name)
+
+    def test_acceptance_rejects_unrelated_added_files(self):
+        for name in ('trace', 'gates'):
+            for path in ('crm-export.json', 'crm.py', 'evidence/forged.json', '.runtime/new.class'):
+                with self.subTest(name=name, path=path):
+                    before = {'Invoice.java': 'source', 'task.md': 'old'}
+                    after = {**before, 'closure.json': 'report', path: 'unauthorized'}
+                    with self.assertRaises(AssertionError):
+                        dispatch.verify_read_only_scope(before, after, name)
+
+    def test_acceptance_preserves_existing_files(self):
+        before = {'Invoice.java': 'source', 'task.md': 'old', 'download.json': 'data',
+                  'evidence/compile.json': 'receipt', '.runtime/Invoice.class': 'compiled'}
+        for name in ('trace', 'gates'):
+            for path in before:
+                for deletion in (False, True):
+                    if path == 'task.md' and not deletion:
+                        continue
+                    with self.subTest(name=name, path=path, deletion=deletion):
+                        after = {**before, 'closure.json': 'report'}
+                        if deletion:
+                            del after[path]
+                        else:
+                            after[path] = 'changed'
+                        with self.assertRaises(AssertionError):
+                            dispatch.verify_read_only_scope(before, after, name)
+
+    def test_trace_rejects_new_check_log(self):
+        with self.assertRaises(AssertionError):
+            dispatch.verify_read_only_scope({'task.md': 'old'},
+                                          {'task.md': 'closed', 'checks.jsonl': 'unrequested check'}, 'trace')
+
+    def test_read_only_phases_preserve_existing_output_files(self):
+        for name, path in (('review', 'review.json'), ('trace', 'closure.json'),
+                           ('gates', 'closure.json'), ('gates', 'checks.jsonl')):
+            with self.subTest(name=name, path=path):
+                before = {'Invoice.java': 'source', path: 'prior output'}
+                dispatch.verify_read_only_scope(before, {**before, path: 'updated output'}, name)
+                with self.assertRaises(AssertionError):
+                    dispatch.verify_read_only_scope(before, {'Invoice.java': 'source'}, name)
 
 
 if __name__ == '__main__':

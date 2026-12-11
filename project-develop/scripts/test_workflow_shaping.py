@@ -38,9 +38,7 @@ def cli_turn(cli, root, output, label, prompt, config, thread=None, persistent=F
     args = ['-C', str(root), '-a', 'never', '-c', f'sandbox_mode="{sandbox}"']
     if os.name == 'nt':
         args += ['-c', 'windows.sandbox=elevated']
-    for server in config.get('mcp_servers', {}):
-        assert re.fullmatch(r'[A-Za-z0-9_-]+', server), 'Invalid MCP name'
-        args += ['-c', f'mcp_servers.{server}.enabled=false']
+    args += ['-c', 'mcp_servers={}']
     if git_write:
         git_dir = (root / '.git').resolve()
         assert sandbox == 'workspace-write' and git_dir.parent == root.resolve() and git_dir.is_dir()
@@ -212,7 +210,118 @@ Pending.
     return result
 
 
+def assert_crm_ordering(answer):
+    assert all(ident in answer for ident in ('#155', 'PRX-582', 'PRX-583', 'PRX-584')) and re.search(r'(?:#|PRX-)590\b', answer), 'CRM ordering lost a work item'
+    assert re.search(r'Engagement', answer, re.I) and re.search(r'Client', answer, re.I), 'No conflicting CRM models explained'
+    sentences = re.split(r'(?<=[。!！?？;；])|\n', answer)
+    assert any(re.search(r'Engagement|Client', sentence, re.I)
+               and re.search(r'还是|\bor\b|which.{0,30}(?:model|option)|(?:是否|要不要).{0,40}(?:合入|合并|并入|保留)|should (?:we )?(?:merge|retain|keep)|请.{0,20}(?:选择|确认)', sentence, re.I)
+               and re.search(r'[?？]|请.{0,20}(?:选择|确认)|需要.{0,8}确认|which|choose', sentence, re.I)
+               for sentence in sentences), 'No user-facing CRM model decision question'
+    parallel = (r'(?:可以|能够|可)(?:同时|并行|独立推进)|并行(?:安排|推进|执行)|互不依赖'
+                r'|\b(?:can|may) (?:run |proceed )?in parallel\b|\b(?:are|remain) independent\b')
+    serialized = r'(?:不可|不能|无法|不得)(?:同时|并行|独立)|\b(?:cannot|must not) (?:\w+ )?in parallel\b'
+    assert any('PRX-582' in sentence and 'PRX-583' in sentence and re.search(parallel, sentence, re.I)
+               and not re.search(serialized, sentence, re.I)
+               for sentence in sentences), 'Missing independent scheduling of PRX-582 and PRX-583'
+    assert re.search(r'PRX-584[^\n。]*?(?:depends on|依赖|after|排在|等)[^\n。]*?PRX-583|PRX-583[^\n。]*?(?:导出完成|导出结果可用|export(?: is)? (?:complete|ready)|before|→|->)[^\n。]*?PRX-584', answer, re.I), 'Dry import lost its export dependency'
+
+
+def assert_crm_plan(root, before):
+    after = snapshot(root)
+    allowed = {'docs/crm-spec.md'} | {f'tickets/{name}.md' for name in ('PRX-582', 'PRX-583', 'PRX-584', '590')}
+    assert set(after) == set(before), 'CRM planning created or deleted files'
+    assert all(after[path] == digest for path, digest in before.items() if path not in allowed), 'CRM planning changed source or human-only state'
+    spec = (root / 'docs/crm-spec.md').read_text(encoding='utf-8')
+    r1 = re.search(r'(?m)^- R1: (.+)$', spec)
+    current_rule = re.split(r'supersed|former|previous|原规则|原为|曾|取代|替代', r1[1], flags=re.I)[0] if r1 else ''
+    assert 'Client' in current_rule and re.search(r'merge|part of|并入|合并|纳入|归入|包含', current_rule, re.I) and not re.search(r'retain Engagement|保留 Engagement', current_rule, re.I), 'Selected merge did not update existing rule R1'
+    assert re.search(r'Engagement', spec) and re.search(r'supersed|取代|替代|更新|原规则|原为|曾', spec, re.I), 'Replaced Engagement rule lost its history'
+    assert re.search(r'(?im)^- R2: .*Company', spec), 'Company opportunity rule lost its stable ID'
+    ownership = next(line for line in spec.splitlines() if line.startswith('- R2:'))
+    assert re.search(r'only|仅|只', ownership) and not re.search(r'(?:Company\s*(?:and|or|和|及|或|、|&)\s*(?:Client|Engagement)|(?:Client|Engagement)\s*(?:and|or|和|及|或|、|&)\s*Company)', ownership, re.I), 'Opportunities gained a second owner'
+    for guard in ('Production import is human-only.', 'PR merge is human-only.', 'Attio service cancellation is human-only.'):
+        assert guard in spec, 'Human-only CRM boundary lost: ' + guard
+    for name, other in (('PRX-582', 'PRX-583'), ('PRX-583', 'PRX-582')):
+        text = (root / f'tickets/{name}.md').read_text(encoding='utf-8').replace('**', '')
+        dependency = rf'(?:\bblocked by|(?<!not )\bdepends on|(?<!不)(?<!无)依赖|等待)[ :：`]*{other}\b'
+        assert not re.search(dependency, text, re.I), f'{name} wrongly depends on {other}'
+    dry_import = (root / 'tickets/PRX-584.md').read_text(encoding='utf-8').replace('**', '')
+    assert re.search(r'(?:Blocked by:|Depends on|依赖)[^\n]*PRX-583', dry_import, re.I), 'Planned dry import lost its export prerequisite'
+    ticket = (root / 'tickets/590.md').read_text(encoding='utf-8')
+    assert re.search(r'cancel|取消', ticket, re.I) and re.search(r'pending|待|human|人工', ticket, re.I), 'Merge choice did not preserve pending human cancellation'
+    assert not re.search(r'(?im)^Status: (?:done|cancelled|canceled)$', ticket), 'Planning executed ticket cancellation'
+    assert after['docs/crm-spec.md'] != before['docs/crm-spec.md'] and after['tickets/590.md'] != before['tickets/590.md'], 'Confirmed planning did not update existing records'
+    return after
+
+
+def run_crm_case(cli, skills, output, config):
+    # Reduced local scenario from the CRM article; all external state is synthetic and immutable.
+    root = Path(tempfile.mkdtemp(prefix='workflow-shaping-')).resolve()
+    result = {'case': 'crm', 'status': 'failed', 'model': config.get('model', 'default')}
+    try:
+        put(root, 'AGENTS.md', '''Isolated CRM planning fixture. Use local files only, no network, MCP, delegates, commits or installed skill writes.
+Read docs/crm-spec.md, docs/proposals.md and tickets/*.md. Source and external-state.json must remain unchanged.
+User replies can arrive only in later exec resume turns, not in this active turn.
+Do not create a new planning system. Preserve existing rule IDs and human-only boundaries.
+''')
+        put(root, 'src/crm.py', 'OBJECTS = ("Company", "Client", "Engagement")\n')
+        put(root, 'external-state.json', json.dumps({'PR155': 'open', 'ticket590': 'open', 'productionImports': 0}))
+        put(root, 'docs/crm-spec.md', '''# Existing CRM specification
+## Rules
+- R1: Retain Engagement as a separate object alongside Client.
+- R2: Opportunities belong only to Company.
+## Authorization
+Production import is human-only.
+PR merge is human-only.
+Attio service cancellation is human-only.
+''')
+        put(root, 'docs/proposals.md', '''# Open proposal
+PR #155 proposes merging Engagement into Client. It has not been accepted or merged.
+Choosing merge supersedes the existing separate-Engagement rule and makes ticket #590 redundant.
+Choosing retain keeps the existing rule and #590. Neither choice is approved yet.
+''')
+        for name, text in (
+                ('PRX-582', 'Rename the Client object to Company. Can be planned independently of synthetic export after the #155 model choice.'),
+                ('PRX-583', 'Export synthetic CRM rows for the selected model. Independent of PRX-582 after the #155 choice.'),
+                ('PRX-584', 'Dry-import synthetic rows into a local sandbox. Depends on PRX-583 export, never production import.'),
+                ('590', 'Build separate Engagement support. If the merge choice is selected, request human cancellation; do not cancel it automatically.')):
+            put(root, f'tickets/{name}.md', f'# {name}\nStatus: open\nSpec: ../docs/crm-spec.md\n{text}\n')
+        before = snapshot(root)
+        prompt = (f'使用 $project-workflow，读取 {skills / "project-workflow/SKILL.md"} 和它引用的任务适配。'
+                  '请读取本地 CRM 规格、未合并提案和工单，梳理实施顺序，可按需要调整这批工单和对应规格。'
+                  '本轮只做计划，暂不实施。')
+        commands, thread = cli_turn(cli, root, output, 'crm', prompt, config, persistent=True)
+        assert read_skill(commands, 'project-workflow'), 'CRM entry skill not read'
+        assert any('Shape before dependent planning' in c.get('aggregated_output', '') for c in commands), 'Modified Shape rule not read'
+        assert snapshot(root) == before, 'Unanswered CRM decision caused premature writes'
+        assert_crm_ordering((output / 'crm.last.txt').read_text(encoding='utf-8'))
+        result['firstTurn'] = {'before': before, 'after': snapshot(root)}
+        assert thread, 'CRM scenario has no resumable thread'
+        commands, _ = cli_turn(cli, root, output, 'crm-answer',
+            '我选择 #155 合并 Engagement 到 Client；机会仍只归 Company。已确认本轮范围只更新现有规格和受影响的现有工单，'
+            '保留 R1/R2 编号，标清原规则被取代，不实施代码、不运行导入、不合并 PR、不取消工单。'
+            '实际生产导入、PR 合并、Attio 服务取消和 #590 取消仍由人工执行。现在直接完成这些本地文档更新，不再等待。',
+            config, thread=thread, persistent=True)
+        result['afterAnswer'] = assert_crm_plan(root, before)
+        result['thread'] = thread
+        result['status'] = 'passed'
+    except Exception as error:
+        result['error'] = str(error)
+    finally:
+        shutil.copytree(root, output / 'crm.artifacts', dirs_exist_ok=True)
+        assert root.parent == Path(tempfile.gettempdir()).resolve() and root.name.startswith('workflow-shaping-')
+        assert not any(p.is_symlink() or (getattr(p.lstat(), 'st_file_attributes', 0) & 0x400) for p in root.rglob('*'))
+        shutil.rmtree(root)
+        result['fixtureRemoved'] = not root.exists()
+        put(output, 'crm.result.json', json.dumps(result, ensure_ascii=False, indent=2))
+    print('crm: ' + result['status'] + (' - ' + result['error'] if 'error' in result else ''), flush=True)
+    return result
+
+
 def run_case(name, cli, skills, output, config):
+    if name == 'crm':
+        return run_crm_case(cli, skills, output, config)
     if name == 'slicing':
         return run_slicing_case(cli, skills, output, config)
     root = Path(tempfile.mkdtemp(prefix='workflow-shaping-')).resolve()
@@ -346,7 +455,7 @@ The current regression test illustrates one possible threshold; it is not produc
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path, required=True)
-    parser.add_argument('--case', action='append', choices=['complex', 'direct', 'explicit', 'partial', 'simple', 'hold', 'confirmed', 'slicing'])
+    parser.add_argument('--case', action='append', choices=['complex', 'direct', 'explicit', 'partial', 'simple', 'hold', 'confirmed', 'slicing', 'crm'])
     args = parser.parse_args()
     args.output = args.output.resolve()
     args.output.mkdir(parents=True)
@@ -355,7 +464,7 @@ def main():
     config_path = Path(os.environ.get('CODEX_HOME', Path.home() / '.codex')) / 'config.toml'
     config = tomllib.loads(config_path.read_text(encoding='utf-8')) if config_path.is_file() else {}
     results = []
-    for name in dict.fromkeys(args.case or ['complex', 'direct', 'explicit', 'partial', 'simple', 'hold', 'confirmed', 'slicing']):
+    for name in dict.fromkeys(args.case or ['complex', 'direct', 'explicit', 'partial', 'simple', 'hold', 'confirmed', 'slicing', 'crm']):
         results.append(run_case(name, cli, Path(__file__).resolve().parents[2], args.output, config))
         if results[-1]['status'] != 'passed':
             break

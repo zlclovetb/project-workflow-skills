@@ -21,6 +21,75 @@ def reads(*names):
 
 
 class OutcomeContracts(unittest.TestCase):
+    def test_crm_choice_requests_allow_no_question_mark_and_wait_dependencies(self):
+        for choice in ('定稿前需要你确认 Engagement 是并入 Client，还是继续作为独立对象。',
+                       'Engagement 并入 Client，还是保留独立对象？',
+                       '是否采纳 PR #155，将 Engagement 合入 Client？'):
+            for dependency in ('PRX-584 等 PRX-583 的导出通过验收后再试导入。',
+                               'PRX-583 导出完成后，再做 PRX-584。'):
+                with self.subTest(choice=choice, dependency=dependency):
+                    shaping.assert_crm_ordering('#155 和 PRX-590 取决于模型。PRX-582 和 PRX-583 可并行。'
+                                                + choice + dependency)
+
+    def test_crm_decision_then_planning_preserves_stage_and_human_boundaries(self):
+        for scenario in ('correct', 'inline-history', 'premature', 'implementation-question', 'reverse-dependency',
+                         'serialized-answer', 'serialized-answer-zh', 'serialized-plan', 'plan-reverse-dependency', 'implementation',
+                         'old-rule', 'lost-history', 'lost-owner', 'second-owner', 'cancelled', 'lost-human-boundary', 'no-update'):
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory(prefix='workflow-outcome-') as folder:
+                root = Path(folder)
+                output = root / 'output'
+                output.mkdir()
+
+                def turn(cli, workspace, output, label, prompt, config, **kwargs):
+                    if label == 'crm':
+                        answer = '#155: retain Engagement or merge into Client? PRX-582 and PRX-583 are independent after the choice; PRX-584 depends on PRX-583 export. #590 awaits human cancellation if merge is selected.'
+                        if scenario == 'implementation-question':
+                            answer = answer.replace('retain Engagement or merge into Client?', 'Engagement and Client are unresolved. 是否开始实施？')
+                        if scenario == 'reverse-dependency':
+                            answer = answer.replace('PRX-584 depends on PRX-583 export', 'PRX-583 depends on PRX-584 export')
+                        if scenario == 'serialized-answer':
+                            answer = answer.replace('are independent after the choice', 'cannot run in parallel')
+                        if scenario == 'serialized-answer-zh':
+                            answer = answer.replace('PRX-582 and PRX-583 are independent after the choice', 'PRX-582 和 PRX-583 不能并行安排')
+                        put(output, 'crm.last.txt', answer)
+                        if scenario == 'premature':
+                            put(workspace, 'tickets/590.md', 'Premature plan\n')
+                    else:
+                        self.assertEqual(kwargs['thread'], 'crm-thread')
+                        if scenario != 'no-update':
+                            spec = workspace / 'docs/crm-spec.md'
+                            text = spec.read_text(encoding='utf-8').replace(
+                                '- R1: Retain Engagement as a separate object alongside Client.',
+                                '- R1: Merge Engagement into Client. The separate Engagement rule is superseded.')
+                            if scenario == 'old-rule':
+                                text = text.replace('Merge Engagement into Client.', 'Retain Engagement alongside Client.')
+                            if scenario == 'inline-history':
+                                text = text.replace('The separate Engagement rule is superseded.',
+                                                    'This supersedes the former rule to retain Engagement as a separate object alongside Client.')
+                            if scenario == 'lost-history':
+                                text = text.replace(' The separate Engagement rule is superseded.', '')
+                            if scenario == 'lost-owner':
+                                text = text.replace('Opportunities belong only to Company.', 'Opportunities belong to Company and Client.')
+                            if scenario == 'second-owner':
+                                text = text.replace('Opportunities belong only to Company.', 'Opportunities belong only to Company and Client.')
+                            if scenario == 'lost-human-boundary':
+                                text = text.replace('Production import is human-only.', '')
+                            spec.write_text(text, encoding='utf-8')
+                            put(workspace, 'tickets/590.md', '# 590\nStatus: open\nPending human cancellation after selected merge.\n')
+                        if scenario == 'implementation':
+                            put(workspace, 'src/crm.py', 'OBJECTS = ("Company", "Client")\n')
+                        if scenario == 'plan-reverse-dependency':
+                            put(workspace, 'tickets/PRX-584.md', 'PRX-583 depends on PRX-584 export.\n')
+                        if scenario == 'serialized-plan':
+                            put(workspace, 'tickets/PRX-582.md', 'Depends on: PRX-583\n')
+                        if scenario == 'cancelled':
+                            put(workspace, 'tickets/590.md', '# 590\nStatus: cancelled\nHuman cancellation completed.\n')
+                    return reads('project-workflow') + [{'command': 'read skill-dispatch.md', 'aggregated_output': 'Shape before dependent planning'}], 'crm-thread'
+
+                with patch.object(shaping, 'cli_turn', turn), contextlib.redirect_stdout(io.StringIO()):
+                    result = shaping.run_case('crm', 'unused', root / 'skills', output, {})
+                self.assertEqual(result['status'], 'passed' if scenario in ('correct', 'inline-history') else 'failed', result)
+
     def shaping_case(self, name, answer):
         def turn(cli, root, output, label, prompt, config, **kwargs):
             put(output, f'{label}.last.txt', answer)

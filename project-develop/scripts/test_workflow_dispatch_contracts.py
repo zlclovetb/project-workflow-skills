@@ -3,14 +3,16 @@ import copy
 import hashlib
 import json
 from pathlib import Path
+import shutil
 import tempfile
 import unittest
 from unittest.mock import patch
 
 from role_spawn import configured_settings
 from test_workflow_cleanup import snapshot
-from test_workflow_dispatch import (ROLES, verify_acceptance_review, verify_delegated_analysis, verify_review_completion,
+from test_workflow_dispatch import (ROLES, replay_review, verify_acceptance_review, verify_delegated_analysis, verify_review_completion,
                                     verify_single_owner, verify_task_rules)
+from test_workflow_roles import archived_event
 
 from test_workflow_loop import REVIEW_LENSES, read_playbook, review_coverage
 from test_workflow_shaping import blocking_edges
@@ -141,6 +143,12 @@ class NewDispatchEvidence(unittest.TestCase):
         item['changes'] = {str(original/'analysis.json'): {'type': 'add'}}
         self.assertEqual(self.validate(), ['child-session'])
         item['changes'] = {str(original/'nested/analysis.json'): {'type': 'add'}}
+        with self.assertRaisesRegex(AssertionError, 'publication'):
+            self.validate()
+        self.records[0]['payload']['cwd'] = r'C:\original\fixture'
+        item['changes'] = {r'c:\ORIGINAL\fixture\nested\..\analysis.json': {'type': 'add'}}
+        self.assertEqual(self.validate(), ['child-session'])
+        item['changes'] = {r'D:\original\fixture\analysis.json': {'type': 'add'}}
         with self.assertRaisesRegex(AssertionError, 'publication'):
             self.validate()
 
@@ -334,6 +342,28 @@ class NewDispatchEvidence(unittest.TestCase):
                 return verify_review_completion(self.root, before, parent_records, 'parent', self.root, self.root, author)
 
         self.assertEqual(verify(records), ('child-session', closure))
+        # Replay a relocated case even when the host returned only a task path.
+        with tempfile.TemporaryDirectory() as directory:
+            archive = Path(directory)
+            shutil.copytree(self.root, archive/'fixture')
+            (archive/'review-start.json').write_text(json.dumps({
+                'files': before, 'implementationSession': 'original-author'}), encoding='utf-8')
+            parent_meta = {'type': 'session_meta', 'payload': {'id': 'parent', 'cwd': '/original/workspace'}}
+            spawn = {'parent_thread_id': 'parent', 'agent_path': '/root/reviewer'}
+            child_meta = {'type': 'session_meta', 'payload': {
+                'id': 'child-session', 'source': {'subagent': {'thread_spawn': spawn}}}}
+            parent_records = copy.deepcopy(records)
+            parent_records[1]['payload']['output'] = json.dumps({'task_name': '/root/reviewer'})
+            for path, events in [(archive, [parent_meta, *parent_records]),
+                                 (archive/'children/child-session', [child_meta, *child])]:
+                path.mkdir(parents=True, exist_ok=True)
+                (path/'runtime.json').write_text(json.dumps({
+                    'records': [event for event in events if archived_event(event)]}), encoding='utf-8')
+            with patch('test_workflow_dispatch.runtime', side_effect=AssertionError('unexpected live lookup')):
+                self.assertEqual(replay_review(archive), ('child-session', closure))
+            (archive/'fixture/Invoice.java').write_text(source+'// revised', encoding='utf-8')
+            with self.assertRaisesRegex(AssertionError, 'retained evidence changed'):
+                replay_review(archive)
         for mutation in ('missing-model', 'missing-effort', 'inherited-fork', 'wrong-model', 'runtime-model', 'runtime-effort', 'no-runtime'):
             bad_records, bad_child = copy.deepcopy(records), copy.deepcopy(child)
             args = json.loads(bad_records[0]['payload']['arguments'])
@@ -365,6 +395,7 @@ class NewDispatchEvidence(unittest.TestCase):
         early_close['payload']['item']['changes'] = {'closure.json': {'type': 'update', 'unified_diff': '+"status": "done"'}}
         for reason, parent_records, child_records, author in (
                 ('No completed', [publication], child, 'original-author'),
+                ('Missing original implementation session', records, child, ' '),
                 ('implementer', records, child, 'child-session'),
                 ('read final source', records, child[1:], 'original-author'),
                 ('Reviewer wrote', records, [publication, *child], 'original-author'),

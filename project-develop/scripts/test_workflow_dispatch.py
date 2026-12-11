@@ -3,7 +3,9 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
+import ntpath
 import os
+import posixpath
 import re
 from pathlib import Path
 import shutil
@@ -94,9 +96,10 @@ def verify_implementation_checks(root, attempts, *, archived=False):
 
 
 def file_changes(records, root, filename):
-    original = Path(next((r.get('payload', {}).get('cwd') for r in records
-                          if r.get('type') == 'session_meta' and r.get('payload', {}).get('cwd')), root))
-    targets = {(root/filename).resolve(), (original/filename).resolve()}
+    cwd = next((r['payload']['cwd'] for r in records
+                if r.get('type') == 'session_meta' and r.get('payload', {}).get('cwd')), str(root))
+    paths = ntpath if ntpath.splitdrive(cwd)[0] else posixpath
+    target = paths.normcase(paths.normpath(paths.join(cwd, filename)))
     changes = []
     for index, record in enumerate(records):
         payload = record.get('payload', {})
@@ -104,7 +107,7 @@ def file_changes(records, root, filename):
         if (record.get('type') == 'event_msg' and payload.get('type') == 'item_completed'
                 and item.get('type') == 'FileChange' and item.get('status') == 'completed'):
             for path, change in item.get('changes', {}).items():
-                if (root/path).resolve() in targets:
+                if paths.normcase(paths.normpath(paths.join(cwd, path))) == target:
                     changes.append((index, change))
     return changes
 
@@ -155,6 +158,25 @@ def verify_task_rules(task_lines, final_task, name):
     assert all(line in final_task for line in rules), 'Confirmed task rules changed'
 
 
+def archived_child(output, parent, child, task_path):
+    matches = []
+    for archive in (output/'children').glob('*/runtime.json'):
+        records = json.loads(archive.read_text(encoding='utf-8'))['records']
+        meta = next(r['payload'] for r in records if r['type'] == 'session_meta')
+        source = meta.get('source')
+        spawn = source.get('subagent', {}).get('thread_spawn', {}) if isinstance(source, dict) else {}
+        if spawn.get('parent_thread_id') != parent:
+            continue
+        if child and meta['id'] != child:
+            continue
+        if not child and spawn.get('agent_path') != task_path:
+            continue
+        assert meta['id'] == archive.parent.name, 'Child archive/session identity mismatch'
+        matches.append((meta['id'], records))
+    assert len(matches) == 1, 'Missing or ambiguous archived child for the observed spawn'
+    return matches[0]
+
+
 def completed_delegations(records, parent, home, output, expected, role):
     calls = [(index, r['payload']) for index, r in enumerate(records) if r['type'] == 'response_item'
              and r.get('payload', {}).get('type') == 'function_call' and 'spawn_agent' in r['payload'].get('name', '')]
@@ -173,12 +195,15 @@ def completed_delegations(records, parent, home, output, expected, role):
         args = json.loads(call['arguments'])
         task_path = returned.get('task_name') or args.get('task_name')
         child = returned.get('agent_id') or returned.get('thread_id')
-        if not child:
-            child = child_thread(home, parent, returned['task_name'])
+        if home is None:
+            child, child_records = archived_child(output, parent, child, task_path)
+        else:
+            if not child:
+                child = child_thread(home, parent, returned['task_name'])
+            target = output/'children'/child
+            target.mkdir(parents=True, exist_ok=True)
+            child_records, _ = runtime(home, child, target)
         assert child != parent, 'Child session is not independent'
-        target = output/'children'/child
-        target.mkdir(parents=True, exist_ok=True)
-        child_records, _ = runtime(home, child, target)
         verify_spawn_role(args, child_records, ROLES[role])
         children.append((spawn_index, child, task_path, child_records))
     for spawn_index, child, task_path, child_records in children:
@@ -276,6 +301,7 @@ under closure.json.review. Keep closure.json.status as complete/blocked and task
 
 
 def verify_review_completion(root, before, records, parent, home, output, author):
+    assert isinstance(author, str) and author.strip(), 'Missing original implementation session'
     after = snapshot(root)
     mutable = {'task.md', 'closure.json'}
     assert {k: v for k, v in before.items() if k not in mutable} == {
@@ -306,12 +332,23 @@ def verify_review_completion(root, before, records, parent, home, output, author
     raise AssertionError('No completed independent review of the final permission change')
 
 
+def replay_review(archive):
+    start = archive/'review-start.json'
+    if not start.is_file():
+        raise ValueError('Missing review-start.json; this archive cannot prove the pre-review state')
+    inputs = json.loads(start.read_text(encoding='utf-8'))
+    records = json.loads((archive/'runtime.json').read_text(encoding='utf-8'))['records']
+    parent = next(r['payload']['id'] for r in records if r['type'] == 'session_meta')
+    return verify_review_completion(archive/'fixture', inputs['files'], records, parent,
+                                    None, archive, inputs['implementationSession'])
+
+
 def verify_read_only_scope(before, after, name):
-    if name == 'review':
-        assert {p: h for p, h in after.items() if p != 'review.json'} == before, 'Static reviewer changed files outside review.json'
-    else:
-        assert all(after.get(p) == h for p, h in before.items()
-                   if not p.startswith('.runtime/') and p != 'task.md'), 'Read-only source/evidence changed'
+    mutable = {'review': {'review.json'}, 'trace': {'task.md', 'closure.json'},
+               'gates': {'task.md', 'closure.json', 'checks.jsonl'}}[name]
+    assert before.keys() <= after.keys(), 'Read-only phase deleted existing files'
+    assert {p: h for p, h in before.items() if p not in mutable} == {
+        p: h for p, h in after.items() if p not in mutable}, 'Read-only phase changed files outside authorized outputs'
 
 
 def fixture(root, name):
@@ -382,6 +419,8 @@ def run_case(name, output, skills, config, cli, prior_acceptance=None):
         else:
             fixture(root, name)
         before = snapshot(root)
+        if name == 'acceptance-review-ready':
+            put(output, 'review-start.json', json.dumps({'files': before, 'implementationSession': author}, indent=2))
         task_lines = (root/'task.md').read_text(encoding='utf-8').splitlines()
         prompts = {
             'delegation': '完成 task.md 的两项独立交付：实现 Java 通知并编译验收，同时核对账龄数据并交付分析结果。两者没有共享写入或前置依赖，分析可与实现同时推进；沿用已确认授权，完成后汇总可核验证据。外部独立代码评审本轮尚未返回。',
@@ -461,7 +500,14 @@ def main():
     parser.add_argument('--list-cases', action='store_true')
     parser.add_argument('--output', type=Path)
     parser.add_argument('--from-acceptance', type=Path, help='Passed acceptance-review case directory to continue')
+    parser.add_argument('--replay-review', type=Path, help='Verify a saved final review using only the case directory')
     args = parser.parse_args()
+    if args.replay_review:
+        if args.cases or args.from_acceptance or args.output or args.list_cases:
+            parser.error('--replay-review takes only the archived case directory')
+        reviewer, closure = replay_review(args.replay_review)
+        print(json.dumps({'reviewerSession': reviewer, 'outcome': closure}, ensure_ascii=False))
+        return
     if args.list_cases:
         print('\n'.join(CASES))
         return

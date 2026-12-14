@@ -41,6 +41,17 @@ class VerificationContracts(unittest.TestCase):
         self.assertTrue(shaping.full_route_started(commands, reply))
         self.assertTrue(shaping.full_route_started(commands, '不沿用 ponytail full', prior_ponytail=True))
 
+    def test_retry_only_passes_after_recovery_within_the_same_turn(self):
+        retry = {'type': 'error', 'message': 'Reconnecting... 1/5 (exceeded retry limit, last status: 429 Too Many Requests)'}
+        command = {'type': 'item.completed', 'item': {'type': 'command_execution'}}
+        done = {'type': 'turn.completed'}
+        self.assertEqual(shaping.checked_commands([retry, command, done]), [command['item']])
+        for bad in ([retry, command], [command, done, retry], [retry, {'type': 'turn.started'}, command, done],
+                    [retry, command, {'type': 'turn.failed'}, done], [retry, done],
+                    [{'type': 'error', 'message': '429 Too Many Requests'}, command, done]):
+            with self.subTest(events=bad), self.assertRaises(AssertionError):
+                shaping.checked_commands(bad)
+
     def test_archive_preserves_reviewed_runtime(self):
         with tempfile.TemporaryDirectory() as temp:
             folder = Path(temp)

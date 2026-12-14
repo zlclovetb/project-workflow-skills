@@ -1,5 +1,6 @@
 """Render Codex spawn settings for a workflow role, or guard against implicit inheritance."""
 import argparse
+from contextlib import closing
 import json
 import os
 from pathlib import Path
@@ -8,13 +9,32 @@ import sqlite3
 import sys
 
 # Codex Desktop can flatten the collaboration namespace into the hook-facing tool name.
-SPAWN_MATCHER = r'^(spawn_agent|Agent|collaboration[.]?spawn_agent)$'
+SPAWN_MATCHER = r'^(Agent|(?:collaboration[.]?)?(?:spawn_agent|followup_task))$'
+MODE_DECLARATION = re.compile(r'(?im)^[ \t]*mode[ \t]*:')
+BOUNDED_MODE = re.compile(MODE_DECLARATION.pattern + r'[ \t]*(design|independent-review)\b', MODE_DECLARATION.flags)
 
 
 def configured_settings(name):
     roles = json.loads((Path(__file__).resolve().parents[1]/'agents/roles.json').read_text(encoding='utf-8'))['roles']
     role = roles[name]
     return {'fork_turns': 'none', 'model': role['model'], 'reasoning_effort': role['reasoning_effort']}
+
+
+def find_rollout(home, thread):
+    paths = set()
+    for db in home.glob('state_*.sqlite'):
+        with closing(sqlite3.connect(db.resolve().as_uri() + '?mode=ro', uri=True, timeout=1)) as conn:
+            columns = {column[1] for column in conn.execute('PRAGMA table_info(threads)')}
+            if 'id' not in columns:
+                continue
+            if 'rollout_path' not in columns:
+                if conn.execute('SELECT 1 FROM threads WHERE id=?', (thread,)).fetchone():
+                    return None
+                continue
+            row = conn.execute('SELECT rollout_path FROM threads WHERE id=?', (thread,)).fetchone()
+        if row and row[0] and Path(row[0]).is_file():
+            paths.add(Path(row[0]).resolve())
+    return next(iter(paths)) if len(paths) == 1 else None
 
 
 def user_quote(event, quote):
@@ -41,14 +61,10 @@ def user_quote(event, quote):
                             return True
                 return False
         home = Path(os.environ.get('CODEX_HOME', Path.home()/'.codex'))
-        for db in home.glob('state_*.sqlite'):
-            with sqlite3.connect(db.resolve().as_uri() + '?mode=ro', uri=True, timeout=1) as conn:
-                row = conn.execute('SELECT rollout_path FROM threads WHERE id=?', (parent,)).fetchone()
-            if row and row[0] and Path(row[0]).is_file():
-                path, session = Path(row[0]), parent
-                break
-        else:
+        path = find_rollout(home, parent)
+        if path is None:
             return False
+        session = parent
     return False
 
 
@@ -72,10 +88,43 @@ def names_changed_settings(quote, args, expected):
     return True
 
 
+def known_child(event, target, role):
+    parent = event.get('session_id')
+    if not parent:
+        return False
+    expected = configured_settings(role)
+    home = Path(os.environ.get('CODEX_HOME', Path.home()/'.codex'))
+    path = target if target.startswith('/root/') else '/root/' + target
+    rows = set()
+    stores = 0
+    for db in home.glob('state_*.sqlite'):
+        with closing(sqlite3.connect(db.resolve().as_uri() + '?mode=ro', uri=True, timeout=1)) as conn:
+            if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='threads'").fetchone():
+                continue
+            if not conn.execute('SELECT 1 FROM threads WHERE id=?', (parent,)).fetchone():
+                continue
+            stores += 1
+            rows.update(conn.execute('''SELECT id,model,reasoning_effort FROM threads JOIN thread_spawn_edges
+                ON id=child_thread_id WHERE parent_thread_id=? AND agent_path=? AND status='open' ''', (parent, path)))
+    return stores == 1 and len(rows) == 1 and next(iter(rows))[1:] == (expected['model'], expected['reasoning_effort'])
+
+
 def denial(event):
     if event.get('hook_event_name') != 'PreToolUse' or not re.fullmatch(SPAWN_MATCHER, event.get('tool_name', '')):
         return None
     args = event.get('tool_input')
+    if event['tool_name'].endswith('followup_task'):
+        target = args.get('target', '') if isinstance(args, dict) else ''
+        # Opaque aliases and IDs cannot prove which model would be woken.
+        named = re.fullmatch(r'(?:/root/)?workflow_(worker|explorer|researcher)__[a-z0-9_-]+', str(target))
+        message = args.get('message') if isinstance(args, dict) else None
+        if named and isinstance(message, str) and message.strip():
+            declared = re.findall(r'(?im)^Workflow role:[ \t]*(\w+)', message)
+            if (all(role.lower() == named[1] for role in declared)
+                    and not BOUNDED_MODE.search(message)
+                    and known_child(event, target, named[1])):
+                return None
+        return 'Do not wake an architect, reviewer or ambiguous target. Use architect_run.py for a new evidence-bound review.'
     if (not isinstance(args, dict) or args.get('fork_turns') != 'none'
             or not all(isinstance(args.get(key), str) and args[key].strip()
                        for key in ('model', 'reasoning_effort'))):
@@ -100,6 +149,8 @@ def denial(event):
         expected = configured_settings(role)
     except KeyError:
         return f'Unknown or incomplete workflow role: {role}'
+    if role in ('architect', 'reviewer') or BOUNDED_MODE.search(message) or 'astra' in args['model'].casefold():
+        return 'Design and independent review require architect_run.py. Native architect, reviewer and Astra dispatch are blocked.'
     if any(args[k] != value for k, value in expected.items()):
         if handoff_role and len(lines) > 1 and lines[1].startswith('User override: '):
             quote = lines[1].removeprefix('User override: ').strip()
@@ -136,6 +187,8 @@ def main():
     args = parser.parse_args()
     if args.project_list is not None and not args.hook:
         parser.error('--project-list requires --hook')
+    if args.role in ('architect', 'reviewer'):
+        parser.error('Use architect_run.py for a bounded independent session')
     if args.matcher:
         print(SPAWN_MATCHER)
     elif args.hook:

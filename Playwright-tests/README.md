@@ -61,3 +61,41 @@ python -B -X utf8 project-develop/scripts/test_workflow_loop.py --output Playwri
 - 完整循环要求实际阈值提问和非空 unittest 结果。测试项目在工单内使用[结构化验收记录](../project-develop/product-dev-rules/templates/acceptance.md)，同一编号只登记一次。关闭后当前结果必须可读、已通过，独立评审需另行核对。历史记录放在 History 或历史章节。阅读参考剧本时应说明当前主导路径，路径不明时不能据此认定为轻量执行。
 - 复用首票归档前核对规则摘要、回合身份、文件摘要和工单依赖。仅保留评审引用的临时输入及既有验收材料。复用过程不会把失败回合登记为通过。最终交付仅发生在临时本地 Git 夹具，不能据此宣称已部署。
 - 验证初始化时，原有测试工程及忽略规则必须保留。生成的验证日志、文本回执和测试结果 JSON 应位于已忽略的产物目录，勿遗留临时 Git 仓库、脚本或运行配置。
+
+## 复杂任务回归
+
+先运行离线测试。真实场景按组选择，用已登录的 Codex CLI 串行执行，每次指定新目录。C02–C03 共用一个会话，C04–C06 共用一个项目。只重试受影响的组，保留失败记录。需要已安装的 ponytail 与 pstack，集成组还需要宿主能按角色配置派发、核对两个独立 Worker 的运行记录。限流、超时和缺少评审均不能算作业务通过。
+
+```powershell
+python -B -X utf8 -m unittest discover -s project-develop/scripts
+python -B -X utf8 project-develop/scripts/test_workflow_complex.py --case revision --case investigation --case integration --case lean --case change --output Playwright-tests/artifacts/complex-01
+```
+
+| 组 | 真实行为和验收证据 |
+| --- | --- |
+| revision · C01 | 复用已有 revision 两轮判断。确认阈值变更，同时修改代码、规格和测试，核对临界值及原主导模式。 |
+| investigation · C02、C03 | 只读测量导出工作负载，核对实际样本、结果和热点。第二轮提供跨系统重复投递记录，检查主导模式、映射、剧本、设计与迁移依赖，确保未提前写文件。 |
+| integration · C04、C05、C06 | 根据已批准的两个冻结接口先设计并核验，再分别派发两个有独占输出的 Worker。检查实际会话、配置、在途重叠、局部测试及主会话的集成反馈。预置接口不兼容，只有真实集成失败且交付被阻止时场景才通过。 |
+| lean · C07 | 只读复核具体重复实现、可复用函数及调用者，同时保护业务语义不同的相似函数。 |
+| change · C08 | 从已完成复杂迁移的交接状态恢复，变更一项规则，回到常规实施。检查新版本及下游证据，保留独立结果和历史记录，复评未到时禁止交付。 |
+
+从输出目录的 `result.json` 查看每组结果，按组读回原始命令、事件和产物。驱动仅对临时项目执行。测试记录可包含本机路径和临时会话内容，留在忽略目录。C06 检验阻断能力，C08 检验交接后行为；从首次澄清到本地提交的验收由 `test_workflow_loop.py` 覆盖。
+
+
+## 设计与独立评审的预算验证
+
+先执行离线用例。测试包含独立进程争抢、会话恢复、同一快照重复申请、评审结果不明、模型授权、同一作者复用和普通角色兼容性。
+
+```powershell
+python -B -X utf8 -m unittest discover -s project-develop/scripts -p 'test_architect*.py'
+python -B -X utf8 -m unittest discover -s project-develop/scripts -p test_workflow_spawn_guard_contracts.py
+python -B -X utf8 -m unittest discover -s project-develop/scripts -p test_workflow_dispatch_contracts.py
+```
+
+在已有授权内，用 `test_workflow_roles.py --case integration --role reviewer --output <新目录>` 实测一次受限只读评审。核对实际会话、模型、档位、临界值的判断及原始文件未变。架构设计用同一驱动的 `--role architect`。普通角色仍用 `integration`，按需重复指定 `--role`。无权调用的模型应保持待验，普通开发不触发模型测试。
+
+A01–A09 使用一个可执行快照对照复用、依赖、并发、恢复、兼容、回滚、集成、精简和文档。A10 检查同一输入、不同会话及设计作者不得自审。离线测试执行夹具代码，真实盲测只提供源码与执行结果。词组检查用于筛查，须结合原答及实际输出复核，不因单轮结果给模型排名。
+
+`python -B -X utf8 project-develop/scripts/test_architect_comparison.py --output <新目录>` 按顺序各调用一次两种 Sol。只有获得明确授权且预算和恢复检查通过，才可在首次运行附加 `--allow-astra`，最后尝试一次候选模型。每个候选按固定任务预占，换输出目录不会清空预算。失败不重试。复用时指定 `--reuse <旧目录>`，严格核对题目、输入摘要、预算和真实最终回答。保留原始回答和分项检查，可用 `architect_cases.grade` 离线重新核对。CLI 接受参数、列出模型和模型真正完成评审分别验证。
+
+已登记项目更换 Hook 脚本和 matcher 后，另行验证宿主信任及实际事件覆盖。合成事件回放仅证明脚本行为，不能替代安装和宿主验证。详见[角色与预算](../project-develop/product-dev-rules/docs/agents/roles.md#设计与评审单次入口)。

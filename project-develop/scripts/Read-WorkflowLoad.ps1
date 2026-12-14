@@ -20,9 +20,9 @@ function Read-Document([string]$Path) {
     if ([string]::IsNullOrWhiteSpace($content)) { throw "Empty document: $Path" }
     if ($Path.Replace('\', '/').EndsWith('/agents/roles.json')) {
         $config = $content | ConvertFrom-Json -ErrorAction Stop
-        $names = @('explorer', 'researcher', 'worker', 'architect')
+        $names = @('explorer', 'researcher', 'worker', 'architect', 'reviewer')
         if (@($config.roles.PSObject.Properties).Count -ne $names.Count) {
-            throw 'Expected four bundled workflow roles.'
+            throw 'Unexpected bundled workflow role count.'
         }
         foreach ($name in $names) {
             $role = $config.roles.$name

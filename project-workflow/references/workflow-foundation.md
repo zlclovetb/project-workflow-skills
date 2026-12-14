@@ -15,6 +15,8 @@
 - **F5 — Ship**：按实际授权完成本地交付、提交或 PR/MR；不自动远程发布。服务器部署是额外阶段，不能替代代码交付，也不能因有配置而获得授权。
 - **F6 — 连续性**：阶段交接保留规则、决定、依赖、证据及下游仍需要的产物；收尾不能删除仍在使用的材料，不能把阶段完成或清理完成当作整个任务完成。
 
+所有实施路径共用[验收与完成条件](../../project-develop/references/skill-dispatch.md#acceptance-and-closure)。按影响范围选择必要检查，复用同一份验收记录。复杂度变化只调整组织方式，不放宽验收条件，也不重复已有效的验证。
+
 ## 维护要求
 
 修改入口、子技能、模板或测试前，读取本文件并检查影响到 F1–F6 的哪些行为。流程定义、工具实现和项目规程分别维护，引用同一权威来源。可以替换工具、模型、跟踪平台或合并重复说明，但保留以上约束；改变已确认流程必须明确交由用户决定，不能静默削弱。
@@ -27,7 +29,7 @@
 | 仅措辞、链接或既有规则的入口路由，行为不变 | 技能格式、引用/锚点及实际 CLI 加载；复用未失效的行为证据，不重复完整回放。 |
 | 角色配置或角色加载、映射、传参、优先级调度规则 | 按[角色按需回归](../../project-develop/product-dev-rules/docs/agents/roles.md#按需回归)默认选择 `test_workflow_roles.py --case integration`，以 `--role <受影响角色>` 和 `--output <新证据目录>` 限定范围；direct 仅用于独立诊断或其分支变更，不作为例行追加。纯解析/断言修改复用适用原始记录重验；触发/选择逻辑用本地测试，未变不跑，不纳入普通开发或每次验收。 |
 | 委派、文件隔离、附加审查或记录方式（角色选模和传参见上行） | 用 `test_workflow_dispatch.py --case <场景> --output <新证据目录>` 选择受影响的场景。委派决策用 `delegation` 核对真实子任务的交付，并用 `implementation` 验证明确定界的小改可由一人完成。验收中追加权限修复用 `acceptance-review` 验证缺少最终复评时保持待验。验证评审恢复时，用 `--case acceptance-review-ready --from-acceptance <已通过的 acceptance-review 案例目录>` 接续同一补丁，复用编译与业务回执。静态审查、证据复用和必验失败分别用 `review`、`trace`、`gates`。涉及完成判断时包含 `gates`。 |
-| ponytail/pstack 模式选择与切换 | 实际 CLI 验证默认实施、专项调用和复杂模式；观察实际技能/映射加载及阶段边界，并包含 `test_workflow_dispatch.py --case gates` 防止丢失完成门禁。 |
+| ponytail/pstack 模式选择、设计、并行集成和精简评审 | 见技能仓库 `Playwright-tests/README.md` 的复杂任务回归。用 `test_workflow_complex.py` 按影响选 C01–C08，核实实际加载、测量、委派和集成结果。变更完成条件同时运行 `test_workflow_dispatch.py --case gates`。 |
 | 架构文档初始化、读取和按变更维护 | `test_workflow_architecture.py` 显式选择受影响的 `--case init`、`--case update` 或 `--case no-impact`，并指定 `--output <新证据目录>`；验证实际内容、来源引用和无关文档保护，普通开发不自动跑此回归。纯引用/断言变化复用有效记录。 |
 | 首次初始化的测试目录创建与已有测试工程保护 | 复用 `test_workflow_architecture.py --case init --case init-existing --output <新证据目录>`，同时验证架构/测试工作区初始化、共享产物归属与已有工程保护；只改其中一分支时选择对应case，不与上行重复回放init。普通开发、用例增改和收尾不自动触发。 |
 | 需求复述、澄清、轻量分流或拆票 | 选择 `test_workflow_shaping.py` 的受影响场景。`windows` 检查项目分级和时长优先级，`simple`、`hold` 检查单次输入宿主的复述、等待与确认续做；`confirmed` 检查已确认范围。活动回合的计时或中途回复行为改变时，用可发送中途输入的会话分别实测到期写入和回复后的实际结果。修改判定时运行 `test_workflow_outcome_contracts.py`。 |

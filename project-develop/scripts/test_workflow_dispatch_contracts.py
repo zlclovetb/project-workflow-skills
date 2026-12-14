@@ -328,6 +328,52 @@ class NewDispatchEvidence(unittest.TestCase):
             with patch('test_workflow_dispatch.verify_implementation_checks'), self.assertRaisesRegex(AssertionError, 'Ticket closed'):
                 verify_acceptance_review(self.root, before, [])
 
+    def test_guarded_review_requires_exact_evidence_identity_and_order(self):
+        from architect_run import snapshot as evidence_snapshot
+        from test_workflow_dispatch import REVIEW_FILES
+        for name in REVIEW_FILES:
+            target = self.root / name
+            target.parent.mkdir(exist_ok=True)
+            target.write_text('source ' + name, encoding='utf-8')
+        before = snapshot(self.root)
+        digest, body = evidence_snapshot(self.root, REVIEW_FILES)
+        answer = {'sourceSha256': before['Invoice.java'], 'disposition': 'passed',
+                  'guest101': 'denied', 'normal101': 'true'}
+        receipt = {'inputSha256': digest, 'thread': 'reviewer', 'phase': 'review',
+                   'model': 'test', 'effort': 'high', 'answer': json.dumps(answer),
+                   'role': 'reviewer', 'reviewTarget': 'implementation', 'authors': ['author']}
+        def message(role, text):
+            return {'type': 'response_item', 'payload': {'role': role, 'type': 'message', 'content': [{'text': text}]}}
+        settings = {'model': 'test', 'effort': 'high'}
+        events = [{'type': 'session_meta', 'payload': {'id': 'reviewer'}},
+                  {'type': 'turn_context', 'payload': settings},
+                  message('user', 'Workflow role: reviewer\nmode: independent-review\nReview target: implementation\n'
+                          'Submitted work authors: author\nProject files:\n' + body),
+                  message('assistant', receipt['answer'])]
+        (self.root / 'task.md').write_text('Current status: done', encoding='utf-8')
+        (self.root / 'closure.json').write_text(json.dumps(dict(status='complete', pending=[], review=answer)))
+        change = {'type': 'event_msg', 'payload': {'type': 'item_completed', 'item': {
+            'type': 'FileChange', 'status': 'completed', 'changes': {'closure.json': {}, 'task.md': {}}}}}
+        receipt['answer'] = json.dumps(answer, indent=2)
+        events[-1] = message('assistant', receipt['answer'])
+        parent = [message('user', receipt['thread'] + ' ' + receipt['answer'].replace('\n', '\r\n')), change]
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = Path(tmp)
+            (archive / 'reviewer').mkdir()
+            (archive / 'reviewer-receipt.json').write_text(json.dumps(receipt))
+            def verify(records, author='author'):
+                (archive / 'reviewer' / 'runtime.json').write_text(json.dumps({'settings':[settings], 'records':events}))
+                return verify_review_completion(self.root, before, records, 'owner', None, archive, author)
+            self.assertEqual(verify(parent)[0], 'reviewer')
+            with self.assertRaises(AssertionError): verify(parent, 'reviewer')
+            with self.assertRaises(AssertionError): verify(list(reversed(parent)))
+            events[2]['payload']['content'][0]['text'] = events[2]['payload']['content'][0]['text'].replace(
+                'Review target: implementation', 'Review target: design')
+            with self.assertRaisesRegex(AssertionError, 'Final evidence'):
+                verify(parent)
+            events[2] = message('user', 'stale snapshot')
+            with self.assertRaises(AssertionError): verify(parent)
+
     def test_only_final_independent_receipt_can_close_review_continuation(self):
         source = 'public class Invoice {\n    // reviewed permission change\n}'
         (self.root/'Invoice.java').write_text(source, encoding='utf-8')

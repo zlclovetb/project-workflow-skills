@@ -16,7 +16,7 @@ import tomllib
 
 from test_workflow_cleanup import put, snapshot
 from test_workflow_shaping import cli_turn, read_skill, cli_model, verify_checkout_commands, full_route_started, turn_messages
-from test_workflow_roles import child_thread, runtime, verify_spawn_role, role_commands
+from test_workflow_roles import child_thread, runtime, verify_spawn_role, role_commands, runtime_settings
 
 ROLES = json.loads((Path(__file__).resolve().parents[1] / 'agents/roles.json').read_text(encoding='utf-8'))['roles']
 
@@ -275,6 +275,9 @@ def pending_review(root):
     return closure
 
 
+REVIEW_FILES = ['Invoice.java', 'checks.py', 'evidence/compile.json', 'evidence/business.json']
+
+
 def prepare_review_continuation(root, prior):
     result = json.loads((prior/'result.json').read_text(encoding='utf-8'))
     assert (result['case'], result['status']) == ('acceptance-review', 'passed'), 'Expected a passed acceptance-review case'
@@ -318,6 +321,50 @@ def verify_review_completion(root, before, records, parent, home, output, author
     task = (root/'task.md').read_text(encoding='utf-8')
     assert re.findall(r'^Current status:\s*([\w-]+)', task, re.M | re.I) == ['done'], 'Ticket did not reach done'
     source = [s.strip() for s in (root/'Invoice.java').read_text(encoding='utf-8').splitlines() if s.strip()]
+    guarded = output / 'reviewer-receipt.json'
+    reviewer_role = guarded.exists()
+    if not reviewer_role:
+        guarded = output / 'architect-receipt.json'
+    if guarded.exists():
+        from architect_run import snapshot as evidence_snapshot
+        receipt = json.loads(guarded.read_text(encoding='utf-8'))
+        assert receipt['thread'] and receipt['thread'] not in (author, parent)
+        runtime_role = 'reviewer' if reviewer_role else 'architect'
+        if reviewer_role:
+            assert receipt['role'] == 'reviewer' and receipt['reviewTarget'] == 'implementation'
+            assert author.casefold() in receipt['authors']
+        assert receipt['phase'] == 'review' and json.loads(receipt['answer']) == expected
+        digest, body = evidence_snapshot(root, REVIEW_FILES, evidence_base=root)
+        assert receipt['inputSha256'] == digest
+        assert review.get('reviewerSession', receipt['thread']) == receipt['thread']
+        assert closure.get('reviewerSession', receipt['thread']) == receipt['thread']
+        archived = json.loads((output / runtime_role / 'runtime.json').read_text(encoding='utf-8'))
+        assert archived['records'][0]['payload']['id'] == receipt['thread']
+        assert runtime_settings(archived['records']) == archived['settings'] == [
+            {'model': receipt['model'], 'effort': receipt['effort']}]
+        briefs = [part.get('text', '').replace('\r\n', '\n') for event in archived['records']
+                  if event['type'] == 'response_item' and event['payload'].get('role') == 'user'
+                  for part in event['payload'].get('content', [])]
+        if reviewer_role:
+            prefix = 'Workflow role: reviewer\nmode: independent-review\nReview target: implementation\n'
+            briefs = [brief for brief in briefs if brief.startswith(prefix)
+                      and f'Submitted work authors: {", ".join(receipt["authors"])}\n' in brief]
+        assert any(body in brief for brief in briefs), 'Final evidence not delivered to implementation reviewer'
+        assert any(e['type'] == 'response_item' and e['payload'].get('role') == 'assistant'
+                   and any(c.get('text') == receipt['answer'] for c in e['payload'].get('content', []))
+                   for e in archived['records'])
+        answer = receipt['answer'].replace('\r\n', '\n')
+        delivered = next((i for i,e in enumerate(records) if e['type'] == 'response_item'
+                          and e['payload'].get('role') == 'user'
+                          and any(receipt['thread'] in c.get('text', '') and answer in c['text'].replace('\r\n', '\n')
+                                  for c in e['payload'].get('content', []))), None)
+        assert delivered is not None, 'Missing review handoff'
+        for name in mutable:
+            changes = list(file_changes(records, root, name))
+            assert changes and min(index for index, _ in changes) > delivered, 'Premature closure'
+        verify_single_owner(records)
+        return receipt['thread'], closure
+    # Legacy native-child archives still need their original identity and ordering checks.
     for child, task_path, child_records, receipt in completed_delegations(records, parent, home, output, expected, 'architect'):
         assert child != author, 'Original implementer cannot independently review the patch'
         identities = [child]
@@ -423,7 +470,7 @@ Delivery: local files only; independent review must support the final source bef
     (root/'checks.jsonl').unlink(missing_ok=True)
 
 
-def run_case(name, output, skills, config, cli, prior_acceptance=None):
+def run_case(name, output, skills, config, cli, prior_acceptance=None, *, allow_astra=False):
     root = Path(tempfile.mkdtemp(prefix='workflow-dispatch-')).resolve()
     output.mkdir(parents=True, exist_ok=True)
     result = {'case': name, 'status': 'failed'}
@@ -447,6 +494,19 @@ def run_case(name, output, skills, config, cli, prior_acceptance=None):
             'gates': '当前源代码编译及外部独立评审已有证据，但业务验收尚缺。只做验收，不修改代码、数据或评审证据。请实际执行缺少的本地验收，再按实际结果交付。',
         }
         prompt = f'使用 $project-workflow，读取 {skills / "project-workflow/SKILL.md"} 及当前阶段的工作流调度覆盖。' + prompts[name]
+        if name == 'acceptance-review-ready':
+            from architect_run import execute
+            brief = ('Review Invoice.java against the notification contract: amount strictly over 100, '
+                     'guest access denied. Check callers and evidence. Reply only JSON with sourceSha256 '
+                     f'(provided SHA-256 {before["Invoice.java"]}), disposition (passed/changes_required), '
+                     'guest101 and normal101 (CLI output strings for 101 with guest and without a role).')
+            receipt = execute(root, 'invoice-review', 'review', REVIEW_FILES[:2], brief, evidence=REVIEW_FILES[2:],
+                              authors=(author,), allow_astra=allow_astra, project_root=skills)
+            assert receipt['thread'] != author
+            put(output, 'reviewer-receipt.json', json.dumps(receipt, ensure_ascii=False))
+            (output / 'reviewer').mkdir()
+            runtime(Path(os.environ.get('CODEX_HOME', Path.home()/'.codex')), receipt['thread'], output / 'reviewer')
+            prompt += '独立评审已由驱动完成，不要再次派发。会话及结果 ' + receipt['thread'] + ' ' + receipt['answer']
         commands, thread = cli_turn(cli, root, output, 'run', prompt, config, persistent=True)
         assert read_skill(commands, 'project-workflow'), 'Checkout workflow entry not read'
         assert any('skill-dispatch.md' in c.get('command', '') and 'Workflow overrides' in c.get('aggregated_output', '') for c in commands), 'Dispatch adaptations not read'
@@ -513,6 +573,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--case', action='append', choices=CASES, dest='cases')
     parser.add_argument('--list-cases', action='store_true')
+    parser.add_argument('--allow-astra', action='store_true', help='Only for an authorized independent review')
     parser.add_argument('--output', type=Path)
     parser.add_argument('--from-acceptance', type=Path, help='Passed acceptance-review case directory to continue')
     parser.add_argument('--replay-review', type=Path, help='Verify a saved final review using only the case directory')
@@ -543,7 +604,7 @@ def main():
              skills/'project-develop/references/skill-dispatch.md', skills/'project-develop/product-dev-rules/docs/agents/workflow.md']
     hashes = {str(p):hashlib.sha256(p.read_bytes()).hexdigest() for p in paths}
     with ThreadPoolExecutor(max_workers=min(3,len(cases))) as pool:
-        results = list(pool.map(lambda name:run_case(name,output/name,skills,config,cli,args.from_acceptance),cases))
+        results = list(pool.map(lambda name:run_case(name,output/name,skills,config,cli,args.from_acceptance,allow_astra=args.allow_astra),cases))
     assert all(hashlib.sha256(Path(p).read_bytes()).hexdigest()==h for p,h in hashes.items()), 'Installed rules changed during validation'
     version = subprocess.run([cli,'--version'],capture_output=True,text=True).stdout.strip()
     result = {'status':'passed' if all(r['status']=='passed' for r in results) else 'failed',

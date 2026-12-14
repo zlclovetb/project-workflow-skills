@@ -126,9 +126,15 @@ def cli_turn(cli, root, output, label, prompt, config, thread=None, persistent=F
 def checked_commands(events, require_commands=True):
     assert any(e['type'] == 'turn.completed' for e in events), 'No completed turn'
     assert not any(e['type'] == 'turn.failed' for e in events), 'CLI turn failed'
-    assert not any(e['type'] == 'error' and not re.fullmatch(
-        r'Reconnecting\.\.\. \d+/\d+ \(workspace routing discovery timed out\)', e.get('message', ''))
-        for e in events), 'CLI error; inspect events'
+    # A retry notice can precede a successful response in the same CLI turn.
+    retry = (r'Reconnecting\.\.\. \d+/\d+ \((?:workspace routing discovery timed out|'
+             r'exceeded retry limit, last status: 429 Too Many Requests)\)')
+    for index, event in enumerate(events):
+        if event['type'] == 'error':
+            assert re.fullmatch(retry, event.get('message', '')), 'CLI error; inspect events'
+            boundary = next((e['type'] for e in events[index + 1:]
+                             if e['type'] in ('turn.started', 'turn.completed', 'thread.started')), None)
+            assert boundary == 'turn.completed', 'CLI retry did not recover in the same turn'
     assert not any(e.get('item', {}).get('type') in ('mcp_tool_call', 'web_search') for e in events), 'External tool used'
     commands = [e['item'] for e in events if e['type'] == 'item.completed'
                 and e.get('item', {}).get('type') == 'command_execution']

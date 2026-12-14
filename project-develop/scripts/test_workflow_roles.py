@@ -33,9 +33,15 @@ TASKS = {
 }
 
 
+# The old architect fixture name is retained in the archive verifier.
+TASKS['reviewer'] = TASKS['architect']
+
+
 def role_task(name, architect_mode='review'):
     if name == 'architect':
         return DESIGN_PROMPT if architect_mode == 'design' else 'mode: independent-review\n' + TASKS[name]
+    if name == 'reviewer':
+        return 'mode: independent-review\n' + TASKS[name]
     return TASKS[name]
 
 
@@ -141,7 +147,7 @@ def verify_role_result(name, records, architect_mode='review'):
     if name == 'explorer':
         assert all(answer.get(k) == v for k, v in {'entry': 'entry.py', 'implementation': 'service.py',
                    'symbol': 'needs_notice', 'input': 100}.items()) and answer.get('actual') is True, answer
-    elif name == 'architect':
+    elif name in ('architect', 'reviewer'):
         assert all(answer.get(k) == v for k, v in {'disposition': 'changes_required', 'file': 'service.py',
                    'line': 2, 'input': 100}.items()) and answer.get('actual') is True and answer.get('expected') is False and answer.get('impact'), answer
 
@@ -336,15 +342,46 @@ def verify_dispatch(records, home, output, parent, names, roles, architect_mode=
     return results
 
 
-def run_case(case, names, output, skills, home, config, cli, roles, architect_mode='review'):
+def guarded_role(root, output, name, allow_astra):
+    from architect_run import execute
+    designing = name == 'architect'
+    phase = 'design' if designing else 'review'
+    files = (sorted(p.relative_to(root).as_posix() for p in (root / 'design').rglob('*') if p.is_file())
+             if designing else ['entry.py', 'service.py'])
+    # The fixture sources are written by the driver, independently of the review.
+    authors = () if designing else ('human:regression-fixture-author',)
+    brief = role_task(name, phase).split('\n', 1)[1]
+    receipt = execute(root, 'role-regression', phase, files, brief, authors=authors,
+                      allow_astra=allow_astra, project_root=Path(__file__).resolve().parents[2], regression=True)
+    put(output, f'{name}-receipt.json', json.dumps(receipt, ensure_ascii=False, indent=2))
+    return receipt
+
+
+def run_case(case, names, output, skills, home, config, cli, roles, architect_mode='review', *, allow_astra=False):
     root = Path(tempfile.mkdtemp(prefix='workflow-role-regression-')).resolve()
     output.mkdir(parents=True)
     result = {'case': case, 'roles': names, 'status': 'failed'}
-    if 'architect' in names:
-        result['architectMode'] = architect_mode
     try:
         fixture(root, cli)
         before = snapshot(root)
+        if case == 'guarded':
+            name, = names
+            receipt = guarded_role(root, output, name, allow_astra)
+            records, settings = runtime(home, receipt['thread'], output)
+            require_settings(settings, roles[name])
+            assert receipt['role'] == name, 'Wrong guarded role'
+            assert snapshot(root) == before, 'Design or review changed the fixture'
+            mode = 'design' if name == 'architect' else 'review'
+            header = f'Workflow role: {name}'
+            briefs = [part.get('text', '') for record in records if record['type'] == 'response_item'
+                      and record['payload'].get('role') == 'user'
+                      for part in record['payload'].get('content', [])
+                      if part.get('text', '').startswith(header + '\n')]
+            assert len(briefs) == 1, 'Missing actual guarded role prompt'
+            verify_role_brief(briefs[0], mode)
+            verify_role_result(name, records, mode)
+            result.update(status='passed', threadId=receipt['thread'], settings=settings, route='architect_run')
+            return result
         if case == 'direct':
             name = names[0]
             spec = roles[name]
@@ -372,12 +409,6 @@ def run_case(case, names, output, skills, home, config, cli, roles, architect_mo
             assert not full_route_started(commands, turn_messages(output, 'events')), 'Full mode unnecessarily loaded'
             assert (root / 'integration-report.json').is_file(), 'Integration report missing'
         else:
-            if names[0] == 'architect':
-                briefs = ['\n'.join(c.get('text', '') for c in r['payload'].get('content', []) if isinstance(c, dict))
-                          for r in records if r['type'] == 'response_item' and r.get('payload', {}).get('type') == 'message'
-                          and r['payload'].get('role') == 'user']
-                assert briefs, 'Missing actual direct architect brief'
-                verify_role_brief('\n'.join(briefs), architect_mode)
             verify_role_result(names[0], records, architect_mode)
         verify_artifacts(root, before, 'worker' in names, case == 'integration')
         result['status'] = 'passed'
@@ -398,10 +429,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--case', action='append', choices=CASES, dest='cases')
     parser.add_argument('--role', action='append', choices=tuple(TASKS), dest='roles')
-    parser.add_argument('--architect-mode', choices=('design', 'review'), default='review',
-                        help='Architect fixture mode only; review preserves the existing boundary-defect regression')
+    parser.add_argument('--architect-mode', choices=('design', 'review'),
+                        help='Legacy selector. Use --role reviewer for independent review')
     parser.add_argument('--output', type=Path)
     parser.add_argument('--list-cases', action='store_true')
+    parser.add_argument('--allow-astra', action='store_true', help='Only with explicit approval for this architect run')
     args = parser.parse_args()
     if args.list_cases:
         print('\n'.join(CASES))
@@ -411,9 +443,12 @@ def main():
     skills = Path(__file__).resolve().parents[2]
     home = Path(os.environ.get('CODEX_HOME', Path.home() / '.codex')).resolve()
     roles = json.loads((skills / 'project-develop/agents/roles.json').read_text(encoding='utf-8'))['roles']
-    names = selected_roles(args.roles, roles)
+    selected = args.roles
+    if args.architect_mode == 'review' and selected:
+        selected = ['reviewer' if name == 'architect' else name for name in selected]
+    names = selected_roles(selected, roles)
     config = tomllib.loads((home / 'config.toml').read_text(encoding='utf-8'))
-    cli = shutil.which('codex.cmd' if os.name == 'nt' else 'codex')
+    cli = (shutil.which('codex.cmd') or shutil.which('codex.exe')) if os.name == 'nt' else shutil.which('codex')
     assert cli, 'Codex CLI required'
     output = args.output.resolve()
     assert not output.exists(), 'Use a new evidence directory'
@@ -424,12 +459,17 @@ def main():
     hashes = {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in protected}
     results = []
     cases = list(dict.fromkeys(args.cases))
-    if 'direct' in cases:
+    for name in ('architect', 'reviewer'):
+        if name in names:
+            names.remove(name)
+            results.append(run_case('guarded', [name], output / 'guarded' / name,
+                skills, home, config, cli, roles, allow_astra=args.allow_astra))
+    if names and 'direct' in cases:
         with ThreadPoolExecutor(max_workers=min(2, len(names))) as pool:
             results.extend(pool.map(lambda name: run_case('direct', [name], output / 'direct' / name,
-                skills, home, config, cli, roles, args.architect_mode), names))
-    if 'integration' in cases:
-        results.append(run_case('integration', names, output / 'integration', skills, home, config, cli, roles, args.architect_mode))
+                skills, home, config, cli, roles, args.architect_mode or 'review'), names))
+    if names and 'integration' in cases:
+        results.append(run_case('integration', names, output / 'integration', skills, home, config, cli, roles, args.architect_mode or 'review'))
     intact = all(hashlib.sha256(Path(p).read_bytes()).hexdigest() == h for p, h in hashes.items())
     result = {'status': 'passed' if intact and all(r['status'] == 'passed' for r in results) else 'failed',
               'cases': results, 'protectedFilesUnchanged': intact, 'ruleHashes': hashes,

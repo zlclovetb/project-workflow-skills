@@ -5,11 +5,11 @@ description: "Task router and rule adapter: default to ponytail full, use focuse
 
 # Project workflow
 
-本技能只做任务分流和规则适配，不维护自有开发生命周期。默认 ponytail full；具体问题按需使用 pstack 专项技能，复杂任务才由完整 poteto-mode 主导。续做时沿用已选路径。同步更新实现、测试和记录不触发升级，只有新增复杂性或用户要求才切换。每个任务只有一个流程主导，选择与切换按[项目适配](../project-develop/references/skill-dispatch.md#select-and-execute)执行。
+本技能负责[任务分流和规则适配](../project-develop/references/skill-dispatch.md#select-and-execute)。默认由 ponytail full 实施，需要专项能力时局部调用 pstack。需要持续协调的复杂工作由完整 poteto-mode 主导。依据新证据调整分工，沿用已有决定与授权，所有路径使用[同一套完成条件](../project-develop/references/skill-dispatch.md#acceptance-and-closure)。
 
 先读项目 AGENTS.md 及本次需要的规程。新的交付需求先按[需求复述与确认](../project-develop/references/skill-dispatch.md#requirement-readback)给用户纠正的机会，再进入相应阶段。已有确认、记录、证据和授权继续沿用。
 
-需要委派时按[角色契约](../project-develop/product-dev-rules/docs/agents/roles.md#配置和调用)匹配职责、宿主能力与独立性，独立评审使用 architect。宿主限制不能免除必需的评审。
+需要委派时按[角色契约](../project-develop/product-dev-rules/docs/agents/roles.md#配置和调用)匹配职责、宿主能力与独立性，待定设计交给 architect，独立评审交给 reviewer。两者使用[同一个受控入口及任务预算](../project-develop/product-dev-rules/docs/agents/roles.md#设计与评审单次入口)。宿主限制不能免除必需的评审。
 
 | 目标 | 执行入口 |
 | --- | --- |

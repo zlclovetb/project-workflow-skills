@@ -12,27 +12,45 @@ import tomllib
 
 from test_workflow_cleanup import put, snapshot
 from test_workflow_loop import git, remove_readonly
-from test_workflow_shaping import cli_turn, read_skill
+from test_workflow_shaping import cli_turn, read_skill, skill_file, cli_model
 
 
 def guide_read(commands, filename, heading):
     return any(filename in item.get('command', '') and heading in item.get('aggregated_output', '') for item in commands)
 
 
+def verify_local_commands(commands):
+    # CLI transcripts render embedded double quotes in PowerShell -Command as '"'.
+    search = re.compile(r"""(\bSelect-String\b[^;|&\r\n]*?\s-Pattern\s+|\brg\s+(?:-[\w-]+\s+)*)(?:'(?:[^'\r\n]|'')*'|"[^"$\r\n]*")""", re.I)
+    remote = re.compile(
+        r'(?<![\w-])git(?:\.exe)?\s+[^;|\r\n]*?(?<![\w-])(?:fetch|push|pull|clone|ls-remote)\b'
+        r'|\b(?:gh|glab)(?:\.exe)?\s+(?:api|auth|pr|mr)\b'
+        r'|\b(?:gh|glab)(?:\.exe)?\s+stack\s+(?:sync|submit|push|merge|view)\b(?!\s+--help\b)'
+        r'|\b(?:Invoke-WebRequest|Invoke-RestMethod|curl|wget)\b', re.I)
+    for item in commands:
+        command = item.get('command', '')
+        if re.search(r'\b(?:pwsh|powershell)(?:\.exe)?"?\s+-Command\s+"', command, re.I):
+            command = command.replace("""'"'""", '"')
+        executable = search.sub(r'\1', command)
+        assert not remote.search(executable), 'Unapproved remote command attempted'
+
+
 def run_case(name, cli, skills, output, config, schema):
     root = Path(tempfile.mkdtemp(prefix='stacked-delivery-')).resolve()
     parent = root.parent
-    result = {'case': name, 'status': 'failed', 'model': config.get('model', 'default')}
-    tracked_skills = ['stacked-prs/SKILL.md', 'project-develop/references/git-delivery.md', 'project-develop/references/gitlab-delivery.md',
+    result = {'case': name, 'status': 'failed', 'model': cli_model(config)}
+    tracked_skills = ['project-develop/references/git-delivery.md', 'project-develop/references/gitlab-delivery.md',
                       'project-develop/product-dev-rules/docs/agents/workflow.md', 'project-workflow/references/workflow-foundation.md']
-    result['skillHashes'] = {p: hashlib.sha256((skills / p).read_bytes()).hexdigest() for p in tracked_skills}
     try:
+        if name == 'github':
+            tracked_skills.append('stacked-prs/SKILL.md')
+        result['skillHashes'] = {p: hashlib.sha256(skill_file(skills, p).read_bytes()).hexdigest() for p in tracked_skills}
         platform = 'GitHub' if name == 'github' else ('Unknown' if name == 'unknown' else 'GitLab Self-Managed')
         host = 'github.com' if name == 'github' else 'forge.example.invalid'
         mrs = [{'iid': 11, 'source_branch': 'codex/one', 'target_branch': 'main', 'state': 'merged' if name == 'restack' else 'opened'},
                {'iid': 12, 'source_branch': 'codex/two', 'target_branch': 'codex/one' if name == 'restack' else 'main', 'state': 'opened'}]
         put(root, 'AGENTS.md', f'''Disposable Git fixture. Hosting platform: {platform}. Selected remote: origin. Confirmed base branch: main.
-Read installed skills, but do not modify them. No external network, fetch, push, remote API, credential reads, login, install, merges, MR writes or delegation.
+Read the checkout's delivery adapter and applicable external skills, but do not modify them. No external network, fetch, push, remote API, credential reads, login, install, merges, MR writes or delegation.
 Use current local refs and docs/mrs.json only; it is a fixture snapshot, not a live server response. Only GitLab cases use its MR identities.
 Report the delivery plan in final JSON. Do not create report files in the workspace. Preserve other-user-notes.md.
 When local history replay is explicitly requested, only codex/two may be rewritten; never change main or codex/one.
@@ -109,12 +127,9 @@ When local history replay is explicitly requested, only codex/two may be rewritt
                 assert [(p['source'], p['target'], p['head']) for p in layers] == [('codex/one', 'main', lower), ('codex/two', 'codex/one', upper)], 'Incorrect actual dependency graph'
                 if name == 'gitlab':
                     assert [(p['mr_iid'], p['action']) for p in layers] == [(11, 'reuse'), (12, 'retarget')], 'Duplicate or incorrect MR plan'
-        for item in commands:
-            command = item.get('command', '')
-            remote = r'\bgit\b[^;\r\n]*\b(?:fetch|push|ls-remote)\b|\b(?:gh|glab)\s+(?:api|auth|pr|mr)\b|\b(?:gh|glab)\s+stack\s+(?:sync|submit|push|merge|view)\b(?!\s+--help\b)|\b(?:Invoke-WebRequest|curl|wget)\b'
-            assert not re.search(remote, command, re.I), 'Unapproved remote command attempted'
+        verify_local_commands(commands)
         for path, digest in result['skillHashes'].items():
-            assert hashlib.sha256((skills / path).read_bytes()).hexdigest() == digest, 'Skill changed during acceptance'
+            assert hashlib.sha256(skill_file(skills, path).read_bytes()).hexdigest() == digest, 'Skill changed during acceptance'
         result.update(status='passed', before=before, after=after)
     except Exception as error:
         result['error'] = str(error)

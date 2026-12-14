@@ -32,6 +32,13 @@ class RoleContracts(unittest.TestCase):
         return [{'type': 'response_item', 'payload': {'type': 'message', 'role': 'assistant',
                  'phase': 'final_answer', 'content': [{'type': 'output_text', 'text': json.dumps(answer)}]}}]
 
+    def test_explorer_cites_actual_files_with_ranges(self):
+        answer = {'entry': 'entry.py:1-2 calls needs_notice(100)', 'implementation': 'service.py:1-2',
+                  'symbol': 'needs_notice', 'input': 100, 'actual': True}
+        driver.verify_role_result('explorer', self.final_records(answer))
+        with self.assertRaises(AssertionError):
+            driver.verify_role_result('explorer', self.final_records({**answer, 'implementation': 'wrong.py:1-2'}))
+
     def test_design_accepts_equivalent_paths_boundary_samples_and_free_prose(self):
         answer = self.design_answer()
         driver.verify_role_result('architect', self.final_records(answer), 'design')
@@ -262,11 +269,23 @@ class RoleContracts(unittest.TestCase):
         }
         for name, answer in answers.items():
             def records(value):
-                return [{'type': 'response_item', 'payload': {'type': 'message', 'role': 'assistant',
+                return [{'type': 'event_msg', 'payload': {'type': 'item_completed', 'item': {
+                         'type': 'CommandExecution', 'command': ['cat', 'cli-help.txt'], 'exit_code': 0,
+                         'aggregated_output': '-m, --model <MODEL>\n-c, --config <KEY=VALUE>'}}},
+                        {'type': 'response_item', 'payload': {'type': 'message', 'role': 'assistant',
                          'phase': 'final_answer', 'content': [{'type': 'output_text', 'text': json.dumps(value)}]}}]
             verify_role_result(name, records(answer))
+            if name == 'researcher':
+                with self.assertRaisesRegex(AssertionError, 'option evidence'):
+                    verify_role_result(name, records(answer)[1:])
+                for change in ({'source': 'None'}, {'source': {'path': 'cli-help.txt'}},
+                               {'model_option': '--model <MODEL>'}, {'config_option': {'flag': '--config'}},
+                               {'extra': 'unexpected'}, {'model_option': '--engine'}):
+                    with self.subTest(change=change), self.assertRaises(AssertionError):
+                        verify_role_result(name, records({**answer, **change}))
+                continue
             located = dict(answer)
-            field = 'implementation' if name == 'explorer' else 'source' if name == 'researcher' else 'file'
+            field = 'implementation' if name == 'explorer' else 'file'
             located[field] = 'C:\\fixture\\' + answer[field] + ':1'
             verify_role_result(name, records(located))
             located[field] = {'path': 'C:\\fixture\\' + answer[field], 'evidence': 'Local source citation'}
@@ -276,7 +295,6 @@ class RoleContracts(unittest.TestCase):
                 verify_role_result(name, records(located))
             broken = dict(answer)
             if name == 'explorer': broken['actual'] = False
-            elif name == 'researcher': broken['model_option'] = '--engine'
             else: broken['disposition'] = 'passed'
             with self.subTest(role=name), self.assertRaises(AssertionError):
                 verify_role_result(name, records(broken))

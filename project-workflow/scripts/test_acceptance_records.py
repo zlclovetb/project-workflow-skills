@@ -34,6 +34,35 @@ class AcceptanceRecordsTest(unittest.TestCase):
         self.evidence.write_bytes(b'actual check output\n')
         self.record = self.root / 'acceptance.md'
 
+    def test_table_acceptance_and_list_metadata_keep_all_checks(self):
+        table = '## 验收条件\n| A1 | R1, R2 | Read saved amount. | 01 |\n'
+        defs = records.specification(table)
+        self.assertEqual(defs, {'A1': {'R1', 'R2'}})
+        ticket = '- **Spec:** [Spec](spec.md)\n- Rules: R1, R2\n- [ ] A1 (R1, R2)'
+        self.assertEqual(records.ticket_ids(ticket, self.spec, self.root / 'issue.md', defs), {'A1'})
+        with self.assertRaisesRegex(ValueError, 'Rules differ'):
+            records.ticket_ids(ticket.replace('Rules: R1, R2', 'Rules: [R1](spec.md#R2)'),
+                               self.spec, self.root / 'issue.md', defs)
+        with self.assertRaisesRegex(ValueError, 'Rules differ'):
+            records.ticket_ids(ticket.replace('Rules: R1, R2', '\x60Rules:\x60 R1'),
+                               self.spec, self.root / 'issue.md', defs)
+        for bad in ('', 'Pending'):
+            with self.assertRaises(ValueError):
+                records.specification(table.replace('Read saved amount.', bad))
+        for bad in ('\nSpec: other.md', '\n- Rules: R1'):
+            with self.assertRaises(ValueError):
+                records.ticket_ids(ticket + bad, self.spec, self.root / 'issue.md', defs)
+
+    def test_historical_block_is_not_a_current_result(self):
+        self.write_results()
+        old = self.record.read_text(encoding='utf-8').split('\n', 1)[1]
+        self.record.write_text('## Evidence\n## History\n' + old, encoding='utf-8')
+        with self.assertRaises(ValueError):
+            records.load_results(self.record, self.spec)
+        self.record.write_text('## Evidence\n' + old + '\n### 历史\n' + old, encoding='utf-8')
+        state = records.load_results(self.record, self.spec)
+        self.assertEqual(records.select_results(state, ['A1'])[0]['id'], 'A1')
+
     def write_results(self, results=None, spec='spec.md', whole=False):
         if results is None:
             results = {'A1': {'status': 'passed', 'evidence': 'one.log'}, 'A2': {'status': 'pending'}}

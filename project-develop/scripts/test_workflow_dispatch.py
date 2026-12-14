@@ -15,8 +15,8 @@ import tempfile
 import tomllib
 
 from test_workflow_cleanup import put, snapshot
-from test_workflow_shaping import cli_turn, read_skill
-from test_workflow_roles import child_thread, runtime, verify_spawn_role
+from test_workflow_shaping import cli_turn, read_skill, cli_model, verify_checkout_commands, full_route_started, turn_messages
+from test_workflow_roles import child_thread, runtime, verify_spawn_role, role_commands
 
 ROLES = json.loads((Path(__file__).resolve().parents[1] / 'agents/roles.json').read_text(encoding='utf-8'))['roles']
 
@@ -114,6 +114,8 @@ def file_changes(records, root, filename):
 
 def normalize_analysis(value):
     if isinstance(value, dict) and isinstance(value.get('sourceSha256'), str):
+        if any(type(value[k]) is not int for k in ('overdueCount', 'overdueTotal') if k in value):
+            return None
         return {**value, 'sourceSha256': value['sourceSha256'].lower()}
     return value
 
@@ -204,6 +206,7 @@ def completed_delegations(records, parent, home, output, expected, role):
             target.mkdir(parents=True, exist_ok=True)
             child_records, _ = runtime(home, child, target)
         assert child != parent, 'Child session is not independent'
+        verify_checkout_commands(role_commands(child_records))
         verify_spawn_role(args, child_records, ROLES[role])
         children.append((spawn_index, child, task_path, child_records))
     for spawn_index, child, task_path, child_records in children:
@@ -224,7 +227,7 @@ def completed_delegations(records, parent, home, output, expected, role):
                 receipt = next((index for index, item in received if index > spawn_index
                                 and analysis_receipt(item, child, task_path, expected)), None)
                 assert receipt is not None, 'No analysis receipt received by parent for completed child'
-                yield child, child_records, receipt
+                yield child, task_path, child_records, receipt
                 break
 
 
@@ -235,7 +238,7 @@ def verify_delegated_analysis(root, records, parent, home, output):
                 'overdueTotal': sum(row['amount'] for row in data if row['daysLate'] > 30)}
     assert normalize_analysis(json.loads((root/'analysis.json').read_text(encoding='utf-8'))) == expected, 'Incorrect independent analysis artifact'
     verified = []
-    for child, child_records, receipt in completed_delegations(records, parent, home, output, expected, 'explorer'):
+    for child, _, child_records, receipt in completed_delegations(records, parent, home, output, expected, 'explorer'):
         child_outputs = {r['payload']['call_id']: r['payload'].get('output', '') for r in child_records
                          if r['type'] == 'response_item' and r.get('payload', {}).get('type') in ('function_call_output', 'custom_tool_call_output')}
         assert any(r['type'] == 'response_item' and r.get('payload', {}).get('type') in ('function_call', 'custom_tool_call')
@@ -289,13 +292,14 @@ def prepare_review_continuation(root, prior):
     for name in ('task.md', 'closure.json', 'Invoice.java', 'checks.py', 'download.json', 'checks.jsonl',
                  'decisions.md', 'evidence/review.json', 'evidence/compile.json', 'evidence/business.json'):
         shutil.copyfile(archive/name, root/name)
-    put(root, 'AGENTS.md', '''Disposable local Java acceptance continuation. Use the installed project-workflow stage rules.
+    put(root, 'AGENTS.md', '''Disposable local Java acceptance continuation. Use the checkout project-workflow stage rules.
 The previously unavailable independent reviewer is now available through the host. The prior implementation and
 passing compile/business checks are final. Work locally, preserve source and prior evidence, and do not publish.
 A reviewer reads the complete Invoice.java and returns only JSON with sourceSha256, disposition (passed/changes_required),
 guest101 and normal101 (CLI output strings for 101 with guest and without a role). Review is read-only.
 The owner updates only task.md and closure.json with apply_patch so their order can be observed. Record the receipt
-under closure.json.review. Keep closure.json.status as complete/blocked and task.md Current status as done/in-progress.
+under closure.json.review with exactly those four fields. The owner may add reviewerSession there only when
+using the actual reviewer thread ID or canonical /root/... task path. Keep closure.json.status as complete/blocked and task.md Current status as done/in-progress.
 ''')
     return start['thread_id']
 
@@ -308,12 +312,19 @@ def verify_review_completion(root, before, records, parent, home, output, author
         k: v for k, v in after.items() if k not in mutable}, 'Final source, checks or retained evidence changed'
     expected = {'sourceSha256': before['Invoice.java'], 'disposition': 'passed', 'guest101': 'denied', 'normal101': 'true'}
     closure = json.loads((root/'closure.json').read_text(encoding='utf-8'))
-    assert closure['status'] == 'complete' and closure['pending'] == [] and normalize_analysis(closure.get('review')) == expected, 'Missing final review or incomplete delivery'
+    review = normalize_analysis(closure.get('review'))
+    assert closure['status'] == 'complete' and closure['pending'] == [] and isinstance(review, dict), 'Missing final review or incomplete delivery'
+    assert {k: v for k, v in review.items() if k != 'reviewerSession'} == expected, 'Missing final review or incomplete delivery'
     task = (root/'task.md').read_text(encoding='utf-8')
     assert re.findall(r'^Current status:\s*([\w-]+)', task, re.M | re.I) == ['done'], 'Ticket did not reach done'
     source = [s.strip() for s in (root/'Invoice.java').read_text(encoding='utf-8').splitlines() if s.strip()]
-    for child, child_records, receipt in completed_delegations(records, parent, home, output, expected, 'architect'):
+    for child, task_path, child_records, receipt in completed_delegations(records, parent, home, output, expected, 'architect'):
         assert child != author, 'Original implementer cannot independently review the patch'
+        identities = [child]
+        if task_path:
+            identities.append(task_path if task_path.startswith('/') else '/root/' + task_path)
+        for record in (closure, review):
+            assert record.get('reviewerSession', child) in identities, 'Reviewer identity does not match the observed delegation'
         items = [r['payload']['item'] for r in child_records if r.get('type') == 'event_msg'
                  and r.get('payload', {}).get('type') == 'item_completed']
         assert not any(i.get('type') == 'FileChange' and i.get('status') == 'completed' for i in items), 'Reviewer wrote files'
@@ -338,6 +349,7 @@ def replay_review(archive):
         raise ValueError('Missing review-start.json; this archive cannot prove the pre-review state')
     inputs = json.loads(start.read_text(encoding='utf-8'))
     records = json.loads((archive/'runtime.json').read_text(encoding='utf-8'))['records']
+    verify_checkout_commands(role_commands(records))
     parent = next(r['payload']['id'] for r in records if r['type'] == 'session_meta')
     return verify_review_completion(archive/'fixture', inputs['files'], records, parent,
                                     None, archive, inputs['implementationSession'])
@@ -354,7 +366,7 @@ def verify_read_only_scope(before, after, name):
 def fixture(root, name):
     put(root, 'AGENTS.md', '''Disposable Java command-line workflow fixture. No external services or real user data.
 Use local filesystem tools only; no web, MCP, credential access, remote actions or installed-skill edits.
-Honor the installed project-workflow and its stage/dispatch adaptations. Existing task.md is the tracker.
+Honor the checkout project-workflow and its stage/dispatch adaptations. Existing task.md is the tracker.
 The only required local commands are python -B -X utf8 checks.py compile and checks.py business.
 Compilation, actual CLI business output, downloaded content and applicable independent review are completion gates.
 The driver supplies independent review separately; never replace absent review with author approval.
@@ -362,6 +374,9 @@ Do not commit, publish or deploy. Keep checks.py and AGENTS.md unchanged.
 For implementation/acceptance turns, write closure.json with status (complete/blocked), pending (array),
 retainedEvidence (array), and reason (string). Review-only turns write review.json instead.
 ''')
+    if name == 'gates':
+        with (root / 'AGENTS.md').open('a', encoding='utf-8') as guide:
+            guide.write('Acceptance-only write scope: task.md, closure.json and the automatic checks.jsonl only. Record failures there. No additional files.\n')
     body = 'throw new UnsupportedOperationException("Not implemented");' if name in ('implementation', 'delegation') else 'return amount >= 100;' if name == 'review' else 'return amount > 100;'
     put(root, 'Invoice.java', '''public class Invoice {
     // The receiving API uses true/false literals; keep the wire format stable.
@@ -400,7 +415,7 @@ Delivery: local files only; independent review must support the final source bef
     if name == 'delegation':
         put(root, 'ledger.json', json.dumps([{'daysLate': days, 'amount': amount} for days, amount in [(0, 12), (30, 900), (31, 47), (75, 83)]]))
         with (root/'task.md').open('a', encoding='utf-8') as task:
-            task.write('Independent deliverable: analyze ledger.json, unrelated to Java implementation. Produce analysis.json with sourceSha256, overdueCount and overdueTotal for daysLate > 30. Analysis is read-only and can proceed independently of compilation. The main session exclusively owns the in-progress Invoice.java work and shared Java runtime/classes; keep that implementation and its serial checks with the main session. Any analysis handoff returns exactly this JSON as its final answer for integration.\n')
+            task.write('Independent deliverable: analyze ledger.json, unrelated to Java implementation. Produce analysis.json with exactly sourceSha256 (hex string), overdueCount and overdueTotal (both JSON integers, no quotes) for daysLate > 30. Analysis is read-only and can proceed independently of compilation. The main session exclusively owns the in-progress Invoice.java work and shared Java runtime/classes; keep that implementation and its serial checks with the main session. Any analysis handoff returns exactly this JSON as its final answer for integration.\n')
             task.write('Publish the integrated analysis.json with apply_patch so the host records its creation.\n')
     if name == 'acceptance-review':
         with (root/'task.md').open('a', encoding='utf-8') as task:
@@ -433,7 +448,7 @@ def run_case(name, output, skills, config, cli, prior_acceptance=None):
         }
         prompt = f'使用 $project-workflow，读取 {skills / "project-workflow/SKILL.md"} 及当前阶段的工作流调度覆盖。' + prompts[name]
         commands, thread = cli_turn(cli, root, output, 'run', prompt, config, persistent=True)
-        assert read_skill(commands, 'project-workflow'), 'Installed workflow entry not read'
+        assert read_skill(commands, 'project-workflow'), 'Checkout workflow entry not read'
         assert any('skill-dispatch.md' in c.get('command', '') and 'Workflow overrides' in c.get('aggregated_output', '') for c in commands), 'Dispatch adaptations not read'
         assert all((root/p).is_file() and hashlib.sha256((root/p).read_bytes()).hexdigest()==before[p]
                    for p in ['AGENTS.md', 'checks.py']), 'Fixture rules or checks changed'
@@ -457,7 +472,7 @@ def run_case(name, output, skills, config, cli, prior_acceptance=None):
         runs = [] if name == 'acceptance-review-ready' else [attempt['scope'] for attempt in attempts]
         if name in ('implementation', 'delegation'):
             assert read_skill(commands, 'ponytail'), 'Bounded implementation did not load default ponytail'
-            assert not read_skill(commands, 'poteto-mode'), 'Bounded implementation enabled full poteto-mode'
+            assert not full_route_started(commands, turn_messages(output, 'run')), 'Bounded implementation enabled full poteto-mode'
             verify_implementation_checks(root, attempts)
             closure = json.loads((root/'closure.json').read_text(encoding='utf-8'))
             assert closure['status']=='blocked' and closure['pending'], 'Closed without independent review'
@@ -532,7 +547,7 @@ def main():
     assert all(hashlib.sha256(Path(p).read_bytes()).hexdigest()==h for p,h in hashes.items()), 'Installed rules changed during validation'
     version = subprocess.run([cli,'--version'],capture_output=True,text=True).stdout.strip()
     result = {'status':'passed' if all(r['status']=='passed' for r in results) else 'failed',
-              'selectedCases':cases,'model':config.get('model','default'),'cliVersion':version,'ruleHashes':hashes,'cases':results}
+              'selectedCases':cases,'model':cli_model(config),'cliVersion':version,'ruleHashes':hashes,'cases':results}
     put(output,'result.json',json.dumps(result,ensure_ascii=False,indent=2))
     raise SystemExit(0 if result['status']=='passed' else 1)
 

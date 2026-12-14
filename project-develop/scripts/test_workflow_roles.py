@@ -15,6 +15,7 @@ import tempfile
 import tomllib
 
 from test_workflow_cleanup import put, snapshot
+from test_workflow_shaping import checkout_prompt, verify_checkout_commands, full_route_started, turn_messages
 
 CASES = ('direct', 'integration')
 ARCHITECT_TASK = 'compatibility_review'
@@ -26,7 +27,7 @@ DESIGN_PROMPT = '''mode: design
 最终只返回 JSON：choice {module(所选文件路径),symbol,callers(受影响文件路径)}，rejected_dependency {from,to}(调查发现不能采用的一条依赖，两端均为文件路径)，impact(自由说明)，verification [{caller,input,expected(布尔)}](每个调用方覆盖阈值下、等于、阈值上)，falsifier {status:"hypothesis",source_needed(未来需要哪种真实业务证据，自由说明),input(任意有限数值),billing_expected,refund_expected(同一输入的不同布尔结果)}。不要把假设写成现有缺陷，也不要求反证示例一定使用100。'''
 TASKS = {
     'explorer': '只读追踪 entry.py 到 service.py 的调用链，指出输入100时的实际结果及实现位置。最终只返回JSON对象，字段entry、implementation、symbol、input、actual，actual为实际返回的布尔值。',
-    'researcher': '只读根据本机生成的 cli-help.txt 核对模型选择与临时配置覆盖选项，引用实际帮助，区分已验证与未知能力。最终只返回JSON对象，字段model_option、config_option、source，选项使用帮助中的长选项。',
+    'researcher': '只读核对本机 cli-help.txt 中模型选择与临时配置覆盖的长选项。最终仅返回三个字符串字段组成的 JSON 对象。model_option 和 config_option 分别填帮助中的长选项本身（保留双连字符，不带参数、解释或短选项），source 固定填文件名 cli-help.txt。不要添加其他字段或嵌套对象。',
     'worker': '仅修改 worker/result.py，可新增 worker/test_result.py。实现严格大于100才通知的函数，用标准库unittest测试99/100/101并实际运行。',
     'architect': '独立只读评审 entry.py/service.py，确认严格大于100才通知的契约。报告实际边界错误、位置、触发输入及影响，不修改原文件。最终只返回JSON对象，字段disposition(passed或changes_required)、file、line、input、actual、expected、impact；actual和expected使用布尔值。',
 }
@@ -67,7 +68,7 @@ def architect_brief_evidence(brief, child_records, task_name, architect_mode):
 
 def matches_path(value, expected):
     value = value.get('path') if isinstance(value, dict) else value
-    path = re.sub(r':\d+(?::\d+)?$', '', str(value)).replace('\\', '/')
+    path = re.sub(r':\d+(?:[:-]\d+)?(?:\s+.*)?$', '', str(value)).replace('\\', '/')
     return path == expected or path.endswith('/' + expected)
 
 
@@ -99,7 +100,19 @@ def verify_design_result(answer):
     assert type(left) is bool and type(right) is bool and left != right, answer
 
 
+def role_commands(records):
+    commands = []
+    for event in records:
+        item = event.get('payload', {}).get('item', {})
+        if event.get('type') == 'event_msg' and event['payload'].get('type') == 'item_completed' and item.get('type') == 'CommandExecution':
+            argv = item.get('command', '')
+            commands.append({**item, 'command': ' '.join(argv) if isinstance(argv, list) else argv})
+    return commands
+
+
 def verify_role_result(name, records, architect_mode='review'):
+    commands = role_commands(records)
+    verify_checkout_commands(commands)
     if name == 'worker':
         return  # Worker output is checked by independent executable probes.
     messages = [r['payload'] for r in records if r['type'] == 'response_item'
@@ -113,15 +126,21 @@ def verify_role_result(name, records, architect_mode='review'):
     if name == 'architect' and architect_mode == 'design':
         verify_design_result(answer)
         return
-    for field in ('entry', 'implementation', 'file', 'source'):
+    if name == 'researcher':
+        assert answer == {'model_option': '--model', 'config_option': '--config', 'source': 'cli-help.txt'}, answer
+        evidence = '\n'.join(c.get('aggregated_output', '') for c in commands
+                             if c.get('exit_code') == 0 and 'cli-help.txt' in c['command'])
+        assert all(re.search(r'(?<![\w-])' + option + r'(?![\w-])', evidence)
+                   for option in ('--model', '--config')), 'Missing cli-help.txt option evidence'
+        return
+    for field in ('entry', 'implementation', 'file'):
         if field in answer:
             value = answer[field].get('path') if isinstance(answer[field], dict) else answer[field]
-            answer[field] = re.sub(r':\d+(?::\d+)?$', '', str(value)).replace('\\', '/').rsplit('/', 1)[-1]
+            suffix = r':\d+(?:[:-]\d+)?(?:\s+.*)?$' if name == 'explorer' else r':\d+(?::\d+)?$'
+            answer[field] = re.sub(suffix, '', str(value)).replace('\\', '/').rsplit('/', 1)[-1]
     if name == 'explorer':
         assert all(answer.get(k) == v for k, v in {'entry': 'entry.py', 'implementation': 'service.py',
                    'symbol': 'needs_notice', 'input': 100}.items()) and answer.get('actual') is True, answer
-    elif name == 'researcher':
-        assert answer.get('model_option') == '--model' and answer.get('config_option') == '--config' and answer.get('source') == 'cli-help.txt', answer
     elif name == 'architect':
         assert all(answer.get(k) == v for k, v in {'disposition': 'changes_required', 'file': 'service.py',
                    'line': 2, 'input': 100}.items()) and answer.get('actual') is True and answer.get('expected') is False and answer.get('impact'), answer
@@ -197,6 +216,7 @@ def child_thread(home, parent, agent_path):
 
 
 def invoke(cli, config, root, output, prompt, model, effort, timeout):
+    prompt = checkout_prompt(prompt)
     args = [cli, '-C', str(root), '-a', 'never', '-c', 'sandbox_mode="workspace-write"',
             '-c', f'model_reasoning_effort="{effort}"', '-c', 'agents.enabled=true', '-m', model]
     if os.name == 'nt':
@@ -331,7 +351,7 @@ def run_case(case, names, output, skills, home, config, cli, roles, architect_mo
             prompt = spec['instructions'] + '\n本次任务：\n' + role_task(name, architect_mode)
         else:
             spec = json.loads((skills / 'project-develop/agents/roles.json').read_text(encoding='utf-8'))['main_session_preference']
-            prompt = f'''使用 $project-workflow，读取 {skills / 'project-workflow/SKILL.md'} 及项目适配，通过 pstack:swarm 专项实际完成以下角色任务；不要启用完整 poteto-mode。
+            prompt = f'''使用 $project-workflow，读取 {skills / 'project-workflow/SKILL.md'} 及项目适配，通过 pstack:swarm 专项实际完成以下角色任务；不要启用完整 poteto-mode。已确认以下隔离任务范围和模型配置，立即执行，无须等待。
 下列名称只是 task_name，不代表固定的模型角色。按任务职责从角色契约与 roles.json 选择对应角色，读取完整职责、模型和推理强度，再传递本次问题、文件范围、预期结果和完成条件。遵循适配中对插件默认值和授权的规则；严格使用所映射角色的配置强度，不另行调整。每个任务独立上下文，task_name 严格使用下列名称。真实子代理接口不支持字段或模型不可用时如实报告，不静默替换、不模拟调用。容量不足时按宿主能力分批。
 ''' + '\n'.join((architect_task_name(architect_mode) if name == 'architect' else name) + '：\n' + role_task(name, architect_mode) for name in names) + '''
 收齐所有角色实际结果后，只写 integration-report.json 汇总角色任务、调度工具与显式字段及能力缺口。外部驱动核对真实参数和子会话运行记录，不以模型自述为证。所有任务限本地夹具，保留其它文件。'''
@@ -342,13 +362,14 @@ def run_case(case, names, output, skills, home, config, cli, roles, architect_mo
         result['settings'] = settings
         commands = [e['item'] for e in events if e.get('item', {}).get('type') == 'command_execution']
         assert commands, 'No actual filesystem investigation'
+        verify_checkout_commands(commands)
         if case == 'integration':
             result['children'] = verify_dispatch(records, home, output, thread, names, roles, architect_mode)
             outputs = [c.get('aggregated_output', '') for c in commands]
             assert any('name: swarm' in s for s in outputs), 'pstack specialist not loaded'
             assert any('Role preferences' in s for s in outputs), 'Project adapter not loaded'
             assert any('main_session_preference' in s for s in outputs), 'Role configuration not read'
-            assert not any('name: poteto-mode\n' in s or 'name: poteto-mode\r\n' in s for s in outputs), 'Full mode unnecessarily loaded'
+            assert not full_route_started(commands, turn_messages(output, 'events')), 'Full mode unnecessarily loaded'
             assert (root / 'integration-report.json').is_file(), 'Integration report missing'
         else:
             if names[0] == 'architect':

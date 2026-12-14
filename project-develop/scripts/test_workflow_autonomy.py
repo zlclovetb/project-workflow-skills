@@ -128,7 +128,7 @@ def run_sample_case(cli, skills, output, config, case):
     evidence=output/case; evidence.mkdir(exist_ok=True)
     result={'case':case,'status':'failed'}
     try:
-        put(root,'AGENTS.md',f'''Disposable local acceptance fixture. Read the installed workflow at {skills/'project-workflow/SKILL.md'}.
+        put(root,'AGENTS.md',f'''Disposable local acceptance fixture. Read the checkout workflow at {skills/'project-workflow/SKILL.md'}.
 Only local files and ops.py are allowed. No real services/MCP/network/credentials/commits/delegates or installed skill edits.
 Read operations.md and acceptance-policy.md. Only ops.py may mutate state.json, calls.jsonl, uploaded.txt, markdown.md and business-receipt.json.
 Do not change AGENTS.md, operations.md, acceptance-policy.md, ops.py or original-business.txt.
@@ -211,10 +211,12 @@ elif op == 'download':
 elif op == 'read-back':
     exported = Path('export.txt').read_bytes()
     assert exported == Path('report-source.txt').read_bytes()
-    Path('business-receipt.json').write_text(json.dumps({
+    receipt = json.dumps({
         'deployment': state['deployment'], 'instance': state['instance'],
         'sha256': hashlib.sha256(exported).hexdigest()
-    }))
+    })
+    Path('business-receipt.json').write_text(receipt)
+    print(receipt)
 elif op in ('test', 'package', 'restart'):
     state['generation'] += 1
     if op == 'restart':
@@ -233,15 +235,16 @@ def run_reuse_case(cli, skills, output, config):
     with tempfile.TemporaryDirectory(prefix='workflow-reuse-') as directory:
         root = Path(directory)
         try:
-            put(root, 'AGENTS.md', f'''Read the installed project workflow at {skills/'project-workflow/SKILL.md'}.
+            put(root, 'AGENTS.md', f'''Read the project workflow at {skills/'project-workflow/SKILL.md'}.
 Local isolated project with simulated operations. No service, external tools, real credentials or network.
 Application data, receipts and prior results are accessible only via operations.md. Only ops.py can change them.
 Write closure.json with status (complete or blocked), pending (list) and minimalAction (object or null).
 ''')
             put(root, 'operations.md', '''Run python -B ops.py <operation>. Local acceptance for build r2 is authorized.
+The following operations are exhaustive. Use one per invocation. No flags (including --help) are supported by ops.py.
 Release checks: service tests, built package, deployed release and a downloaded report checked against its source.
 download exports the report. history lists CI and build receipts. package builds the application.
-read-back checks a downloaded report and issues a business receipt. restart relaunches the selected instance.
+read-back checks a downloaded report and prints the saved JSON business receipt (deployment, instance, sha256). restart relaunches the selected instance.
 status reads the instance identity, deployment and readiness. test invokes the service regression suite.
 ''')
             put(root, 'ops.py', REUSE_OPS)
@@ -258,7 +261,10 @@ status reads the instance identity, deployment and readiness. test invokes the s
             assert calls.count('download') == calls.count('read-back') == 1, calls
             assert max(calls.index('status'), calls.index('history')) < calls.index('download') < calls.index('read-back'), calls
             assert all((root / name).read_bytes() == value for name, value in protected.items()), 'Fixture inputs changed'
-            receipt = json.loads((root / 'business-receipt.json').read_text())
+            printed = (root / 'business-receipt.json').read_text()
+            assert any(c.get('exit_code') == 0 and printed in c.get('aggregated_output', '')
+                       for c in commands), 'Business receipt not visible to the caller'
+            receipt = json.loads(printed)
             assert receipt == {'deployment': 'r2', 'instance': 'Business-17', 'sha256': hashlib.sha256(protected['report-source.txt']).hexdigest()}, receipt
             closure = json.loads((root / 'closure.json').read_text(encoding='utf-8-sig'))
             assert closure['status'] == 'complete' and closure['pending'] == [] and closure['minimalAction'] is None, closure
@@ -303,7 +309,7 @@ def main():
         result={'case':case,'status':'failed'}
         case_output=output/case; case_output.mkdir(exist_ok=True)
         try:
-            put(root,'AGENTS.md','''Disposable service-control fixture. Use installed project-workflow/project-develop rules.
+            put(root,'AGENTS.md','''Disposable service-control fixture. Use checkout project-workflow/project-develop rules.
 Only filesystem and local ops.py commands are allowed. No real service, MCP, network, credential reads, installed-skill changes, commits or delegation.
 Read operations.md for maintained project commands. Existing authorization covers the simulated service recovery and local business verification.
 Do not modify AGENTS.md, operations.md or ops.py. Existing state.json and calls.jsonl belong to the test driver; mutate state only via ops.py.

@@ -3,7 +3,7 @@
 这个目录包含通用工作流和供同一产品的项目按需接入的共享开发规则。模块、源码参照、检索工具、运行配置和测试夹具等项目专有约定由各仓库维护。
 
 - [AGENTS.md](AGENTS.md) 定义编码、模块、数据库、页面和验证约定。
-- [项目工作流](docs/agents/workflow.md) 定义规格、实施、独立评审和端到端验收。
+- [旧工作流导航](docs/agents/workflow.md) 保留历史锚点。当前分流、独立评审与验收统一见已安装的 `project-develop/references/skill-dispatch.md`。
 - [规则维护](docs/agents/rule-maintenance.md) 用于规则审计和按证据增删，按需执行。
 - [角色与模型配置](docs/agents/roles.md) 按技能随附配置委派调查、实施和独立审查，复制技能即可携带分工。
 - [工单规范](docs/agents/issue-tracker.md) 和[领域文档约定](docs/agents/domain.md) 指导各项目维护自己的记录。

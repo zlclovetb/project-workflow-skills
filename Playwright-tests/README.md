@@ -31,3 +31,33 @@ python -B -X utf8 project-develop/scripts/test_workflow_dispatch.py --replay-rev
 ```powershell
 python -B -X utf8 project-develop/scripts/test_workflow_shaping.py --case crm --output Playwright-tests/artifacts/crm-shape-01
 ```
+
+## 可选 CLI 回归
+
+从仓库根目录运行，使用全新输出目录。仅需外部技能的场景才读取已安装的对应技能，仓库缺失的三个本地技能不会由安装副本替代。驱动从检出目录解析三个项目技能，拒绝命令中显式引用用户级同名安装路径。测试报告保留原始 CLI 事件，不能从提示词或最终回答推断实际加载来源。使用共享 `cli_turn` 的场景可通过进程环境变量 `WORKFLOW_TEST_MODEL` 显式选择当前账号支持的 CLI 模型，不改全局配置。角色回归按独立的角色配置运行。
+
+```powershell
+python -B -X utf8 project-develop/scripts/test_workflow_shaping.py --case windows --case revision --case simple --case hold --case confirmed --output Playwright-tests/artifacts/intake-01
+python -B -X utf8 project-develop/scripts/test_workflow_architecture.py --case init --case init-existing --output Playwright-tests/artifacts/init-01
+```
+
+`windows` 推演分级、默认、明确时长、已批准、暂停和必答决策。`revision` 在同一会话中变更已确认阈值，核对实现、规格、测试与实际边界，避免只因多处同步而启用完整剧本。单次 CLI 回合无法证明活动计时或客户端按钮生效。另用能接收中途消息的受控会话核验到期前后文件、暂停纠正后越过原截止时间仍未写入、放行后只写修订内容。
+
+CRM 首轮要求结构化列出选择题、人工工单、并行项与直接依赖。第二轮按实际工单和规格校验，状态、验收归属及依赖反例见 `test_workflow_crm_contracts.py`。仅判定逻辑有变化时复验已有两轮归档，保留原始输出。
+
+```powershell
+python -B -X utf8 project-develop/scripts/test_workflow_shaping.py --replay-crm Playwright-tests/artifacts/crm-shape-01
+```
+
+完整循环可单独运行。驱动在临时 Git 仓库中注入边界错误和遗漏的验收项，核对独立复评、变更后重新验收、工单依赖、限定范围的本地提交以及用户未完成改动。完整循环和工作区初始化每轮 CLI 最长 480 秒，其他共享驱动默认 240 秒。超时保留现场，不能作为已完成回合。只有通过对应阶段校验的归档才能用于 `--resume-after-plan` 或 `--resume-after-first`。旧归档可能缺少忽略规则或转换了换行，恢复时需对照原始摘要。
+
+```powershell
+python -B -X utf8 project-develop/scripts/test_workflow_loop.py --output Playwright-tests/artifacts/loop-01
+```
+
+### 回归与证据
+
+- 不传 `--case` 的 shaping 驱动默认包含 11 项。外部澄清技能先问再写，用户明确确认后只写要求的文档。实际等待时间与桌面按钮需另在支持交互的宿主验证。
+- 完整循环要求实际阈值提问和非空 unittest 结果。测试项目在工单内使用[结构化验收记录](../project-develop/product-dev-rules/templates/acceptance.md)，同一编号只登记一次。关闭后当前结果必须可读、已通过，独立评审需另行核对。历史记录放在 History 或历史章节。阅读参考剧本时应说明当前主导路径，路径不明时不能据此认定为轻量执行。
+- 复用首票归档前核对规则摘要、回合身份、文件摘要和工单依赖。仅保留评审引用的临时输入及既有验收材料。复用过程不会把失败回合登记为通过。最终交付仅发生在临时本地 Git 夹具，不能据此宣称已部署。
+- 验证初始化时，原有测试工程及忽略规则必须保留。生成的验证日志、文本回执和测试结果 JSON 应位于已忽略的产物目录，勿遗留临时 Git 仓库、脚本或运行配置。

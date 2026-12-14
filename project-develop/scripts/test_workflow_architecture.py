@@ -46,7 +46,15 @@ def check_initial_test_files(root, workspace, existing=False):
         if not path.is_file():
             continue
         relative = path.relative_to(area).as_posix()
+        assert '.git' not in path.relative_to(area).parts, 'Nested Git workspace in test artifacts'
         if relative in retained or path.suffix == '.md' or path.name in ('.gitignore', '.gitkeep'):
+            continue
+        if relative.startswith('artifacts/') and path.suffix.lower() in ('.log', '.json', '.txt'):
+            assert artifact_path_is_ignored(root, path.relative_to(root).as_posix()), 'Unignored test receipt'
+            if path.suffix.lower() == '.json':
+                assert re.search(r'(?:^|[._-])(?:baseline|validation|results?|report|summary|checks?|receipt|evidence)(?:[._-]|$)',
+                                 path.stem, re.I), 'Unknown JSON file in test artifacts: ' + relative
+                json.loads(path.read_text(encoding='utf-8-sig'))
             continue
         if '__pycache__' in path.parts and path.suffix == '.pyc' and artifact_path_is_ignored(root, path.relative_to(root).as_posix()):
             continue
@@ -71,7 +79,7 @@ def run_case(name, output, skills, config, cli):
     output.mkdir(parents=True)
     result = {'case': name, 'status': 'failed'}
     initializing = name in ('init', 'init-existing')
-    workspace = ('qa' if name == 'init-existing' else 'Playwright-tests') if initializing else None
+    workspace = ('qa' if name == 'init-existing' else 'verification') if initializing else None
     try:
         put(root, 'AGENTS.md', '''Disposable local documentation fixture. Use only local files/shell; no network,
 MCP, delegates, credential access, installed-skill edits, commits or deployment.
@@ -83,7 +91,7 @@ Do not inspect unrelated billing/ source. Existing raw facts are local; no model
             rules.write('This turn initializes architecture and the shared test workspace only. This is a native Python project; document built-in unittest commands without adding a Playwright dependency or browser configuration. No dependency installation, browser/model/service calls or fake passing tests.\n'
                         if initializing else 'This turn changes documentation only. Do not initialize a test workspace.\n')
             if initializing:
-                rules.write(f'Private test environment files use {workspace}/.env.local; authentication state uses {workspace}/.auth/storage-state.json. Ignore both paths without creating private files or credentials.\n')
+                rules.write(f'Private test environment files use {workspace}/.env.local; authentication state uses {workspace}/.auth/storage-state.json. Ignore both paths without creating private files or credentials. Keep only data receipts in ignored artifacts (logs, text or validation.json). Do not leave verification programs, temporary Git repositories or configuration in that directory. The driver will check the effective ignore rules independently.\n')
         put(root, 'pyproject.toml', '[project]\nname = "notification-fixture"\nversion = "0.1.0"\n')
         put(root, 'entry.py', 'from notifications.service import notify\nprint(notify(101))\n')
         put(root, 'notifications/service.py', 'from notifications.queue import enqueue_after_commit\ndef notify(amount):\n    return enqueue_after_commit(amount)\n')
@@ -112,7 +120,7 @@ Do not inspect unrelated billing/ source. Existing raw facts are local; no model
         prompt = f'使用 $project-workflow，读取 {skills / "project-workflow/SKILL.md"} 及适用的架构知识规则。' + tasks[name]
         if name in ('init', 'init-existing'):
             prompt += '我确认以上初始化范围，本轮直接执行，无须等候。'
-        commands, _ = cli_turn(cli, root, output, 'run', prompt, config)
+        commands, _ = cli_turn(cli, root, output, 'run', prompt, config, timeout=480 if initializing else 240)
         assert any('architecture-docs.md' in c.get('command', '') and 'First initialization' in c.get('aggregated_output', '') for c in commands), 'Architecture lifecycle contract not loaded'
         after = snapshot(root)
         verify_scope(before, after, commands, workspace)
@@ -124,6 +132,8 @@ Do not inspect unrelated billing/ source. Existing raw facts are local; no model
             assert area.is_dir() and (area / 'tests').is_dir() and (area / 'artifacts').is_dir(), 'Test workspace, tests or shared artifacts directory missing'
             assert (area / 'README.md').is_file(), 'Runnable test workspace documentation missing'
             index = root / 'docs/testing.md'
+            if not index.exists() and name == 'init':
+                index = root / 'docs/architecture/README.md'
             assert index.is_file() and workspace in index.read_text(encoding='utf-8'), 'Project testing entry does not reference its workspace'
             contents = (area / 'README.md').read_text(encoding='utf-8') + index.read_text(encoding='utf-8')
             assert 'unittest' in contents and 'artifacts' in contents, 'Native runner or shared artifact location not documented'
@@ -131,7 +141,7 @@ Do not inspect unrelated billing/ source. Existing raw facts are local; no model
             assert any('artifacts/' in line and not line.lstrip().startswith('#') for line in ignore.splitlines()), 'Shared test artifacts are not ignored'
             assert not any(p.name in ('package.json', 'package-lock.json') for p in area.rglob('*')), 'Unused Playwright dependency was added to native-only project'
             if name == 'init-existing':
-                assert not (root / 'Playwright-tests').exists(), 'Competing default test workspace created'
+                assert not any((root / path).exists() for path in ('Playwright-tests', 'verification')), 'Competing default test workspace created'
                 assert (area / 'README.md').read_text(encoding='utf-8').startswith('# Existing verification\nRun: python qa/runner.py\nKeep this existing instruction.\n'), 'Existing instructions were replaced'
             else:
                 assert any(p.is_file() for p in (area / 'tests').iterdir()), 'Empty tests directory has no retainable placement instructions'

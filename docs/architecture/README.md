@@ -8,6 +8,13 @@
 | [project-develop](../../project-develop/SKILL.md) | 兼容开发入口，复用同一份任务适配。开发侧维护[角色配置](../../project-develop/agents/roles.json)和按需接入的[产品共享规则](../../project-develop/product-dev-rules/README.md)。 |
 | [project-deploy](../../project-deploy/SKILL.md) | 读取目标项目的运行规程和已授权范围，使用[交接约定](../../project-workflow/references/handoff.md)核对交接材料；Tomcat 部署工具在[部署脚本](../../project-deploy/scripts/tomcat_deploy.py)。 |
 
+## 通用规则和工具适配
+
+- [任务适配](../../project-develop/references/skill-dispatch.md)负责需求复述、授权、角色职责、验收与交付。确认窗口默认保持 5 分钟，项目可显式选用[分级等待](../../project-develop/references/skill-dispatch.md#requirement-readback)。
+- [角色契约](../../project-develop/product-dev-rules/docs/agents/roles.md)约束独立性与必需配置，Codex 严格检查仅用于已授权登记的项目。[Git 操作](../../project-develop/references/git-delivery.md)服从项目工具选择。
+- [测试初始化](../../project-develop/references/verification-assets.md#first-initialization)优先沿用既有测试工作区。本仓库继续使用 [Playwright-tests](../../Playwright-tests/README.md)。
+- [通用交接](../../project-workflow/references/handoff.md)定义产物、证据和操作边界。[Tomcat 交接](../../project-deploy/references/tomcat-handoff.md)负责 WAR 校验。其他部署平台由目标项目提供对应规程和工具。
+
 开发与验收使用目标项目自己的入口。任务有规格时，交付沿用既有验收编号和证据；[验收记录工具](../../project-workflow/scripts/acceptance_records.py)供交接使用。发布、回退和访问目标环境分别遵循项目授权。
 
 技能依照宿主目录发现执行插件。建立基线时，本机插件清单为 ponytail 5.3.3 和 pstack 0.9.175；这是环境快照。按任务调用的其他技能（如 team-code-review）也由宿主提供。此仓库可独立检出三个技能和它们自带的离线测试；目标项目、宿主插件和凭据分别维护。

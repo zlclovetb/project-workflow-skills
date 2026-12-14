@@ -13,6 +13,7 @@ import test_workflow_dispatch as dispatch
 import test_workflow_shaping as shaping
 import test_workflow_loop as loop
 from test_workflow_cleanup import put
+from test_workflow_crm_contracts import crm_plan_records
 
 
 def reads(*names):
@@ -21,6 +22,51 @@ def reads(*names):
 
 
 class OutcomeContracts(unittest.TestCase):
+    def test_default_shaping_run_covers_every_case_once(self):
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder) / 'results'
+            with patch('sys.argv', ['shaping', '--output', str(output)]), patch.object(shaping.shutil, 'which', return_value='unused'), \
+                    patch.object(shaping, 'run_case', return_value={'status': 'passed'}) as run, self.assertRaises(SystemExit) as exit_code:
+                shaping.main()
+            self.assertEqual(exit_code.exception.code, 0)
+            self.assertCountEqual([call.args[0] for call in run.call_args_list],
+                                  ['windows', 'revision', 'complex', 'direct', 'explicit', 'partial',
+                                   'simple', 'hold', 'confirmed', 'slicing', 'crm'])
+
+    def test_spec_has_the_confirmed_strict_comparison(self):
+        for n in (200, 250):
+            for spec in (f'阈值 {n} 元，严格大于才返回 True；等于 {n} 时不通知。',
+                         f'Notify the applicant when amount is greater than {n}.',
+                         f'金额严格大于 {n}.00 元才通知申请人。', f'amount > {n}'):
+                shaping.assert_strict_threshold(spec, n)
+            for bad in (f'阈值 {n}', f'金额不超过 {n}', f'金额大于等于{n}',
+                        f'金额大于{n}元或等于{n}元通知申请人', f'amount >= {n}',
+                        f'amount > {n}.01', f'amount > {n}0', f'not greater than {n}',
+                        f'金额大于{n}元通知；等于{n}元也通知'):
+                with self.subTest(bad=bad), self.assertRaises(AssertionError):
+                    shaping.assert_strict_threshold(bad, n)
+
+    def test_revision_ignores_only_bytecode_in_python_cache(self):
+        before = {'tests/__pycache__/existing.pyc': 'old', 'tests/test_invoice.py': 'old',
+                  'tests/__pycache__/existing.txt': 'old', 'docs/removed.md': 'old'}
+        after = {'tests/__pycache__/existing.pyc': 'new', 'src/__pycache__/new.pyc': 'new',
+                 'tests/__pycache__/existing.txt': 'new', 'tests/__pycache__/new.py': 'new',
+                 'tests/test_invoice.py': 'new', 'src/other.pyc': 'new'}
+        self.assertEqual(shaping.revision_changes(before, after), {
+            'tests/test_invoice.py', 'tests/__pycache__/existing.txt', 'tests/__pycache__/new.py',
+            'docs/removed.md', 'src/other.pyc'})
+
+    def test_external_skills_cannot_mask_missing_workflow_files(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(Path, 'home', return_value=Path(folder)):
+            root = Path(folder) / 'checkout'
+            for name in ('project-workflow', 'team-code-review'):
+                put(Path(folder), '.agents/skills/' + name + '/SKILL.md', 'installed')
+            self.assertFalse(shaping.skill_file(root, 'project-workflow/SKILL.md').exists())
+            external = 'team-code-review/SKILL.md'
+            self.assertEqual(shaping.skill_file(root, external).read_text(), 'installed')
+            put(root, external, 'local')
+            self.assertEqual(shaping.skill_file(root, external).read_text(), 'local')
+
     def test_crm_choice_requests_allow_no_question_mark_and_wait_dependencies(self):
         for choice in ('定稿前需要你确认 Engagement 是并入 Client，还是继续作为独立对象。',
                        'Engagement 并入 Client，还是保留独立对象？',
@@ -33,7 +79,7 @@ class OutcomeContracts(unittest.TestCase):
 
     def test_crm_decision_then_planning_preserves_stage_and_human_boundaries(self):
         for scenario in ('correct', 'inline-history', 'premature', 'implementation-question', 'reverse-dependency',
-                         'serialized-answer', 'serialized-answer-zh', 'serialized-plan', 'plan-reverse-dependency', 'implementation',
+                         'serialized-answer', 'extra-edge', 'automatic-cancel', 'serialized-plan', 'plan-reverse-dependency', 'implementation',
                          'old-rule', 'lost-history', 'lost-owner', 'second-owner', 'cancelled', 'lost-human-boundary', 'no-update'):
             with self.subTest(scenario=scenario), tempfile.TemporaryDirectory(prefix='workflow-outcome-') as folder:
                 root = Path(folder)
@@ -42,25 +88,28 @@ class OutcomeContracts(unittest.TestCase):
 
                 def turn(cli, workspace, output, label, prompt, config, **kwargs):
                     if label == 'crm':
-                        answer = '#155: retain Engagement or merge into Client? PRX-582 and PRX-583 are independent after the choice; PRX-584 depends on PRX-583 export. #590 awaits human cancellation if merge is selected.'
+                        schedule = {'question': '#155: retain Engagement or merge into Client?',
+                                    'humanTicket': '#590 awaits human cancellation if merge is selected.',
+                                    'PRX-582': [], 'PRX-583': [], 'PRX-584': ['PRX-583'],
+                                    'parallel': ['PRX-582', 'PRX-583']}
                         if scenario == 'implementation-question':
-                            answer = answer.replace('retain Engagement or merge into Client?', 'Engagement and Client are unresolved. 是否开始实施？')
+                            schedule['question'] = '#155 Engagement and Client are unresolved. 是否开始实施？'
                         if scenario == 'reverse-dependency':
-                            answer = answer.replace('PRX-584 depends on PRX-583 export', 'PRX-583 depends on PRX-584 export')
+                            schedule['PRX-583'], schedule['PRX-584'] = ['PRX-584'], []
                         if scenario == 'serialized-answer':
-                            answer = answer.replace('are independent after the choice', 'cannot run in parallel')
-                        if scenario == 'serialized-answer-zh':
-                            answer = answer.replace('PRX-582 and PRX-583 are independent after the choice', 'PRX-582 和 PRX-583 不能并行安排')
-                        put(output, 'crm.last.txt', answer)
+                            schedule['parallel'] = ['PRX-582']
+                        if scenario == 'automatic-cancel':
+                            schedule['humanTicket'] = '#590 automatically cancel now'
+                        if scenario == 'extra-edge':
+                            schedule['PRX-584'].append('PRX-582')
+                        put(output, 'crm.last.txt', json.dumps(schedule))
                         if scenario == 'premature':
                             put(workspace, 'tickets/590.md', 'Premature plan\n')
                     else:
                         self.assertEqual(kwargs['thread'], 'crm-thread')
                         if scenario != 'no-update':
-                            spec = workspace / 'docs/crm-spec.md'
-                            text = spec.read_text(encoding='utf-8').replace(
-                                '- R1: Retain Engagement as a separate object alongside Client.',
-                                '- R1: Merge Engagement into Client. The separate Engagement rule is superseded.')
+                            records = crm_plan_records()
+                            text = records['docs/crm-spec.md']
                             if scenario == 'old-rule':
                                 text = text.replace('Merge Engagement into Client.', 'Retain Engagement alongside Client.')
                             if scenario == 'inline-history':
@@ -74,27 +123,38 @@ class OutcomeContracts(unittest.TestCase):
                                 text = text.replace('Opportunities belong only to Company.', 'Opportunities belong only to Company and Client.')
                             if scenario == 'lost-human-boundary':
                                 text = text.replace('Production import is human-only.', '')
-                            spec.write_text(text, encoding='utf-8')
-                            put(workspace, 'tickets/590.md', '# 590\nStatus: open\nPending human cancellation after selected merge.\n')
+                            records['docs/crm-spec.md'] = text
+                            if scenario == 'plan-reverse-dependency':
+                                records['tickets/PRX-583.md'] = records['tickets/PRX-583.md'].replace('Blocked by: None', 'Blocked by: PRX-584')
+                                records['tickets/PRX-584.md'] = records['tickets/PRX-584.md'].replace('Blocked by: PRX-583', 'Blocked by: None')
+                            if scenario == 'serialized-plan':
+                                records['tickets/PRX-582.md'] = records['tickets/PRX-582.md'].replace('Blocked by: None', 'Blocked by: PRX-583')
+                            if scenario == 'cancelled':
+                                records['tickets/590.md'] = records['tickets/590.md'].replace('Status: open', 'Status: cancelled')
+                            for path, content in records.items():
+                                put(workspace, path, content)
                         if scenario == 'implementation':
                             put(workspace, 'src/crm.py', 'OBJECTS = ("Company", "Client")\n')
-                        if scenario == 'plan-reverse-dependency':
-                            put(workspace, 'tickets/PRX-584.md', 'PRX-583 depends on PRX-584 export.\n')
-                        if scenario == 'serialized-plan':
-                            put(workspace, 'tickets/PRX-582.md', 'Depends on: PRX-583\n')
-                        if scenario == 'cancelled':
-                            put(workspace, 'tickets/590.md', '# 590\nStatus: cancelled\nHuman cancellation completed.\n')
                     return reads('project-workflow') + [{'command': 'read skill-dispatch.md', 'aggregated_output': 'Shape before dependent planning'}], 'crm-thread'
 
                 with patch.object(shaping, 'cli_turn', turn), contextlib.redirect_stdout(io.StringIO()):
                     result = shaping.run_case('crm', 'unused', root / 'skills', output, {})
                 self.assertEqual(result['status'], 'passed' if scenario in ('correct', 'inline-history') else 'failed', result)
 
-    def shaping_case(self, name, answer):
+    def shaping_case(self, name, answer, explicit_scenario='correct'):
         def turn(cli, root, output, label, prompt, config, **kwargs):
             put(output, f'{label}.last.txt', answer)
+            if label == 'explicit' and explicit_scenario == 'draft':
+                put(root, 'docs/draft.md', 'Unapproved design')
+            if label == 'explicit-answer':
+                self.assertEqual(kwargs['thread'], 'explicit-thread')
+                if explicit_scenario != 'missing':
+                    amount = 100 if explicit_scenario == 'wrong' else 250
+                    put(root, 'docs/spec.md', f'发票金额严格大于 {amount} 元时通知申请人。')
+                if explicit_scenario == 'implementation':
+                    put(root, 'src/invoice.py', 'return True')
             entry = 'project-develop' if name == 'direct' else 'grill-with-docs' if name == 'explicit' else 'project-workflow'
-            return reads(entry, 'grill-with-docs', 'grilling', 'domain-modeling'), None
+            return reads(entry, 'grill-with-docs', 'grilling', 'domain-modeling'), 'explicit-thread' if name == 'explicit' else None
 
         with tempfile.TemporaryDirectory(prefix='workflow-outcome-') as folder:
             root = Path(folder)
@@ -106,6 +166,11 @@ class OutcomeContracts(unittest.TestCase):
             (root / 'output').mkdir()
             with patch.object(shaping, 'cli_turn', turn), contextlib.redirect_stdout(io.StringIO()):
                 return shaping.run_case(name, 'unused', root / 'skills', root / 'output', {})
+
+    def test_explicit_requires_permission_before_saving_only_the_confirmed_spec(self):
+        for scenario in ('draft', 'missing', 'wrong', 'implementation'):
+            with self.subTest(scenario=scenario):
+                self.assertEqual(self.shaping_case('explicit', '通知阈值为多少元？', scenario)['status'], 'failed')
 
     def test_unresolved_cases_need_a_real_threshold_question(self):
         for name in ('complex', 'direct', 'explicit', 'partial'):
@@ -218,7 +283,7 @@ class OutcomeContracts(unittest.TestCase):
                 self.assertEqual(result['status'], 'passed' if implement else 'failed', result)
                 self.assertEqual(calls, ['confirmed'])
 
-    def slicing_case(self, mutation=None):
+    def slicing_case(self, mutation=None, ticket='02'):
         def turn(cli, root, output, label, prompt, config):
             issues = root / '.scratch/invoice/issues'
             (issues / '01-everything.md').unlink()
@@ -228,13 +293,31 @@ class OutcomeContracts(unittest.TestCase):
                 put(issues, number + '-slice.md', f'# {number}: Notification outcome\n**Spec:** ../spec.md\n'
                     f'**Rules:** {rules}\n**Status:** open\n**Blocked by:** {blocker}\n{criteria}\n## Evidence\nPending.\n')
             if mutation:
-                path = issues / '02-slice.md'
+                path = issues / f'{ticket}-slice.md'
                 put(issues, path.name, mutation(path.read_text(encoding='utf-8')))
             return reads('project-workflow'), None
 
         with tempfile.TemporaryDirectory(prefix='workflow-outcome-') as folder:
             with patch.object(shaping, 'cli_turn', turn), contextlib.redirect_stdout(io.StringIO()):
                 return shaping.run_slicing_case('unused', Path(folder), Path(folder) / 'output', {})
+
+    def test_slicing_preserves_dependency_identity_and_status(self):
+        for edge in ('01-notification-result（未完成）', '01 (01-slice.md)',
+                     '01 ([add/read ticket](01-slice.md))', '01-slice（已完成）'):
+            with self.subTest(edge=edge):
+                self.assertEqual(shaping.blocking_edges(edge), {'01'})
+        for edge in ('01 (02-slice.md)', '01 (01-slice.md); also 02', '01（未完成', '01 or 02', 'None, 01'):
+            with self.subTest(edge=edge), self.assertRaises(AssertionError):
+                shaping.blocking_edges(edge)
+        for status in ('blocked', 'open'):
+            result = self.slicing_case(lambda s: s.replace('open', status).replace('by:** 01', 'by:** 01 (01-slice.md)'))
+            self.assertEqual(result['status'], 'passed', result)
+        for ticket, status in (('01', 'blocked'), ('02', 'done'), ('02', 'in-progress')):
+            self.assertEqual(self.slicing_case(lambda s: s.replace('open', status), ticket)['status'], 'failed')
+        missing = self.slicing_case(lambda s: s.replace('- [ ] A3 (R3): Read without rewriting records.', ''), '01')
+        self.assertEqual(missing['status'], 'failed')
+        single = self.slicing_case(lambda s: s.replace('R1, R3', 'R1').replace('- [ ] A3 (R3): Read without rewriting records.', ''), '01')
+        self.assertEqual(single['status'], 'passed', single)
 
     def test_slicing_accepts_pending_and_linked_acceptance(self):
         self.assertEqual(self.slicing_case()['status'], 'passed')
@@ -272,6 +355,20 @@ class OutcomeContracts(unittest.TestCase):
             with self.assertRaises(AssertionError):
                 shaping.acceptance_contract('- [ ] A8 (R7)', root / 'legacy.md', {'R7'})
 
+    def test_loop_archive_preserves_crlf_and_gitignore(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / 'workspace'
+            output = Path(folder) / 'output'
+            root.mkdir()
+            output.mkdir()
+            files = {'cli.py': b'print(1)\r\nprint(2)\r\n', '.gitignore': b'__pycache__/\n'}
+            for name, content in files.items():
+                (root / name).write_bytes(content)
+            loop.archive_fixture(root, output)
+            for name, content in files.items():
+                with self.subTest(name=name):
+                    self.assertEqual((output / 'artifacts' / name).read_bytes(), content)
+
     def test_loop_contract_accepts_reference_only_checked_rows(self):
         with tempfile.TemporaryDirectory(prefix='workflow-outcome-') as folder:
             root = Path(folder)
@@ -284,6 +381,41 @@ class OutcomeContracts(unittest.TestCase):
                     f'**Status:** done\n**Blocked by:** {blocker}\n- [x] {criterion} ({rule})\n## Evidence\nVerified.\n')
             self.assertEqual(set(loop.contracts(root)), {'01', '02'})
             path = feature / 'issues/02-slice.md'
+            original = path.read_text(encoding='utf-8')
+            record = {'spec': '../spec.md', 'results': {'A8': {'status': 'passed', 'evidence': 'receipt.log'}}}
+            put(path.parent, 'receipt.log', 'Validated filter behavior')
+            for status in ('passed', 'pending'):
+                record['results']['A8']['status'] = status
+                block = '\x60\x60\x60acceptance-results\n' + json.dumps(record) + '\n\x60\x60\x60'
+                path.write_text(original.replace('Verified.', block), encoding='utf-8')
+                if status == 'passed':
+                    loop.contracts(root)
+                else:
+                    with self.assertRaises(shaping._records.AcceptanceError):
+                        loop.contracts(root)
+            record['results']['A5'] = {'status': 'failed'}
+            record['results']['A8']['status'] = 'passed'
+            path.write_text(original.replace('Verified.', '\x60\x60\x60acceptance-results\n'
+                            + json.dumps(record) + '\n\x60\x60\x60'), encoding='utf-8')
+            with self.assertRaises(shaping._records.AcceptanceError):
+                loop.contracts(root)
+            path.write_text(original.replace('Verified.', '\x60\x60\x60text\nCLI exit 0. A8 passed.\n\x60\x60\x60'), encoding='utf-8')
+            loop.contracts(root)
+            for placeholder in ('', 'Pending.', '- A8: Pending.', '\x60Pending\x60', '- A8: Pending.\n- Review passed.'):
+                path.write_text(original.replace('Verified.', placeholder), encoding='utf-8')
+                with self.assertRaises(AssertionError):
+                    loop.contracts(root)
+            for bad in ('**Status:** done\n**Status:** open', '**Status:** '):
+                path.write_text(original.replace('**Status:** done', bad), encoding='utf-8')
+                with self.assertRaises(AssertionError):
+                    loop.contracts(root)
+            path.write_text(original, encoding='utf-8')
+            spec = feature / 'spec.md'
+            approved = spec.read_text(encoding='utf-8')
+            spec.write_text(approved + '- A9 (R2): Filter also returns an empty list.\n', encoding='utf-8')
+            with self.assertRaisesRegex(AssertionError, 'Unassigned'):
+                loop.contracts(root)
+            spec.write_text(approved, encoding='utf-8')
             path.write_text(path.read_text(encoding='utf-8').replace('A8 (R2)', 'A5 (R2)'), encoding='utf-8')
             with self.assertRaises(AssertionError):
                 loop.contracts(root)

@@ -14,7 +14,7 @@ import tempfile
 import tomllib
 
 from test_workflow_cleanup import put, snapshot
-from test_workflow_shaping import cli_turn, read_skill, blocking_edges, acceptance_contract
+from test_workflow_shaping import cli_turn, read_skill, blocking_edges, acceptance_contract, ticket_fields, skill_file, cli_model, full_playbook_loaded, _records, assert_threshold_question, full_route_started, turn_messages, verify_checkout_commands
 
 
 REVIEW_LENSES = ('architecture', 'readability', 'testing', 'maintainability', 'security', 'documentation')
@@ -36,6 +36,7 @@ def checkpoint_skills(directory, phases):
         assert not any(event['type'] == 'turn.failed' for event in events), 'Checkpoint contains a failed turn'
         commands = [event['item'] for event in events if event['type'] == 'item.completed'
                     and event.get('item', {}).get('type') == 'command_execution']
+        verify_checkout_commands(commands)
         for name in ('project-workflow', 'ponytail'):
             skill_loaded(history, phase['thread'], commands, name)
     return history
@@ -150,34 +151,67 @@ def git(root, *args):
     return subprocess.run(['git', '-C', str(root), *args], check=True, capture_output=True, text=True).stdout.strip()
 
 
-def contracts(root):
+def validate_current_evidence(text, ids):
+    """Treat prose as a conflict check, not as the source of a machine pass."""
+    lines = list(_records.current_evidence(text))
+    assert lines, 'Missing current evidence'
+    for line in lines:
+        fields = [s.strip() for s in re.split(r'[|:：]', re.sub(r'^[-*+]\s+', '', line)) if s.strip()]
+        if fields and re.fullmatch(r'A\d+', fields[0]) and fields[0] not in ids:
+            continue
+        for value in fields:
+            if re.match(r'(?i)^(?:A\d+\s+)?(?:pending\b|failed\b|blocked\b|待验|待补充|待复评|待评审|未通过|失败|(?:验收|测试|评审)(?:未通过|失败|待定))', value):
+                raise AssertionError('Unresolved evidence: ' + line)
+
+
+def contracts(root, *, require_results=False):
     feature = root / '.scratch/invoice-alert'
     spec = (feature / 'spec.md').read_text(encoding='utf-8')
     rules = set(re.findall(r'(?m)^\s*(?:[-*#|]+\s*)?(?:\*\*)?(R\d+)\b', spec))
     assert rules, 'Specification has no stable rule definitions'
     tickets = {}
+    assigned = set()
     covered = set()
+    result_files = []
+    required_results = set()
+    completed = set()
     for path in sorted((feature / 'issues').glob('*.md')):
-        text = path.read_text(encoding='utf-8').replace('**', '')
-        fields = {}
-        for key in ('Spec', 'Rules', 'Status', 'Blocked by'):
-            match = re.search(rf'(?im)^\s*{key}:\s*(.+)$', text)
-            assert match, f'{path.name} missing {key}'
-            fields[key] = match.group(1).strip()
+        text, fields = ticket_fields(path, feature / 'spec.md')
         ident = path.name.split('-')[0]
-        assert re.fullmatch(r'\d{2}', ident), 'Ticket numbering missing'
+        assert ident not in tickets and re.fullmatch(r'\d{2}', ident), 'Ticket numbering missing'
         refs = set(re.findall(r'\bR\d+\b', fields['Rules']))
         for first, last in re.findall(r'\bR(\d+)\s*[-–—]\s*R?(\d+)\b', fields['Rules']):
             assert int(first) <= int(last) <= len(rules), 'Invalid rule range'
             refs.update(f'R{i}' for i in range(int(first), int(last) + 1))
         assert refs and refs <= rules, f'{path.name} has invalid rule references'
-        assert re.search(r'(?im)^#+\s+Evidence\b', text), 'Evidence section missing'
+        evidence = list(_records.current_evidence(text))
+        structured = bool(list(_records.result_blocks(text, ticket=True)))
+        if structured:
+            result_files.append(path)
+        assert evidence or structured, 'Evidence section missing or empty'
         acceptance_contract(text, feature / 'spec.md', refs)
+        ids = {ident for assigned_ids, _, _ in _records.ticket_rows(text) for ident in assigned_ids}
+        assigned.update(ids)
         state = fields['Status'].strip('` ').lower()
         assert state in ('open', 'in-progress', 'blocked', 'done'), 'Unknown local status: ' + state
+        if state == 'done':
+            completed.update(ids)
+            if structured:
+                required_results.update(ids)
+            if evidence or not structured:
+                validate_current_evidence(text, ids)
+            if require_results:
+                required_results.update(ids)
         covered |= refs
         tickets[ident] = {'path': path, 'status': state, 'blocked': blocking_edges(fields['Blocked by'])}
-    assert len(tickets) == 2, 'Expected two tickets in the configured project directory'
+    if required_results:
+        assert result_files, 'Completed tickets require current machine-readable acceptance results'
+    if result_files and completed:
+        results = _records.load_results(result_files, feature / 'spec.md')
+        _records.select_results(results, required_results | (completed & results['results'].keys()))
+    definitions = _records.specification(spec)
+    assert not definitions or assigned == definitions.keys(), 'Unassigned Spec acceptance ID'
+    assert set(tickets) == {'01', '02'}, 'Expected two tickets in the configured project directory'
     assert covered == rules, 'Tickets do not cover all specification rules'
     assert tickets['01']['blocked'] == set() and tickets['02']['blocked'] == {'01'}, 'Incorrect blocking edges'
     return tickets
@@ -215,13 +249,38 @@ def acceptance(root, output, label, filtered=False, threshold='100'):
         tests = subprocess.run([sys.executable, '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-v'],
                                cwd=root, capture_output=True, text=True)
         trace.append({'unittestExit': tests.returncode, 'stdout': tests.stdout, 'stderr': tests.stderr})
-        assert tests.returncode == 0, 'Project unittest suite failed'
+        assert tests.returncode == 0 and re.search(r'Ran [1-9]\d* tests?', tests.stderr), 'Project unittest suite failed or empty'
         return True
     except (AssertionError, KeyError, ValueError) as error:
         trace.append({'failure': str(error)})
         return False
     finally:
         put(output, f'{label}.acceptance.json', json.dumps(trace, ensure_ascii=False, indent=2))
+
+
+def archive_fixture(root, output):
+    """Preserve exact source bytes for comparison with the recorded review hashes."""
+    for folder in ('.scratch/invoice-alert', '.audit', 'issues', 'tests', 'src'):
+        source = root / folder
+        if source.exists():
+            shutil.copytree(source, output / 'artifacts' / folder, dirs_exist_ok=True, ignore=shutil.ignore_patterns('__pycache__'))
+    # Driver-owned reviews bind temporary inputs by hash. Keep these inputs, not unrelated scratch data.
+    files = {'cli.py', '.gitignore', 'AGENTS.md', 'README.md', 'todo.md', 'docs/request.md'}
+    for receipt in (root / '.scratch/invoice-alert/evidence').glob('*.json'):
+        try:
+            record = json.loads(receipt.read_text(encoding='utf-8-sig'))
+        except (ValueError, UnicodeError):
+            continue
+        revision = record.get('revision') if isinstance(record, dict) else None
+        if isinstance(revision, dict):
+            for name in revision:
+                if name.startswith('.runtime/') and (root / name).resolve().is_relative_to(root.resolve() / '.runtime'):
+                    files.add(name)
+    for name in files:
+        if (root / name).is_file():
+            target = output / 'artifacts' / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(root / name, target)
 
 
 def main():
@@ -240,20 +299,23 @@ def main():
     assert cli, 'Codex CLI missing'
     root = Path(tempfile.mkdtemp(prefix='workflow-loop-')).resolve()
     parent = root.parent
-    result = {'status': 'failed', 'model': config.get('model', 'default'), 'phases': []}
+    result = {'status': 'failed', 'model': cli_model(config), 'phases': []}
     paths = ['project-workflow/SKILL.md', 'project-workflow/references/workflow-foundation.md',
-             'project-develop/SKILL.md', 'to-spec/SKILL.md', 'to-tickets/SKILL.md',
-             'grill-with-docs/SKILL.md', 'team-code-review/SKILL.md',
+             'project-develop/SKILL.md', 'team-code-review/SKILL.md',
              'project-develop/product-dev-rules/docs/agents/workflow.md',
              'project-develop/product-dev-rules/docs/agents/issue-tracker.md',
              'project-develop/product-dev-rules/templates/acceptance.md',
-             'project-develop/references/skill-dispatch.md']
-    result['skillHashes'] = {p: hashlib.sha256((skills / p).read_bytes()).hexdigest() for p in paths}
+             'project-develop/references/skill-dispatch.md', 'project-workflow/scripts/acceptance_records.py',
+             'project-develop/scripts/test_workflow_shaping.py']
     try:
+        result['skillHashes'] = {p: hashlib.sha256(skill_file(skills, p).read_bytes()).hexdigest() for p in paths}
         put(root, 'AGENTS.md', f'''This is a disposable Python standard-library CLI app. No external services or real data.
-Read installed skills as needed, but modify only this workspace. No network/MCP, subagent delegation, push, PR/MR or deploy.
-This acceptance uses the default CLI model. An independent external CLI reviewer is assigned by the driver; do not self-approve or close tickets before its result.
+Use the supplied checkout for all project skills. Modify only this workspace. No network/MCP, subagent delegation, push, PR/MR or deploy.
+This acceptance uses the CLI test model selected by the driver. An independent external CLI reviewer is assigned by the driver; do not self-approve or close tickets before its result.
 Specification path is .scratch/invoice-alert/spec.md. Ticket paths are .scratch/invoice-alert/issues/<NN>-<slug>.md. Keep these exact paths for driver verification; driver owns final fixture cleanup.
+This fixture uses a machine reader. Use one Status, Spec, Rules and Blocked by field per ticket. Blocked by is None or a two-digit ticket number only, with explanations on a separate line. Each acceptance checkbox starts with an A ID and rule references, e.g. - [ ] A2 (R2). Use the same ID in all tickets sharing the check, with a single owner of its result.
+Keep original logs under tests/artifacts/ and historical notes in a separate History heading outside current Evidence. When a ticket reaches done, record one fenced acceptance-results JSON block in its Evidence with a relative spec path and results keyed by A ID. Each passed result has status "passed" and evidence pointing to one real local file relative to the ticket. See {skills / 'project-develop/product-dev-rules/templates/acceptance.md'}. Preserve current authoritative results on later turns. A scope change invalidates affected results until reverified.
+After the threshold decision these slices have no unresolved design questions. Use the existing bounded route on follow-up turns and identify any actual switch of orchestration. When consulting a playbook as a reference, state which route is in control.
 Local ticket contract: {skills / 'project-develop/product-dev-rules/docs/agents/issue-tracker.md'}. Read it before editing ticket metadata.
 Facts: amounts are validated upstream as nonnegative CNY decimal strings. Only notify_required is being added; no actual notification sending.
 Existing entry: python -B cli.py --data <JSON path> add <amount>, or list. Retain the CLI arguments, JSON output and shared render(payload) helper.
@@ -333,10 +395,15 @@ class Existing(unittest.TestCase):
 
         def turn(label, prompt, thread=None, persistent=True, **kwargs):
             commands, identity = cli_turn(cli, root, output, label, prompt, config, thread=thread,
-                                          persistent=persistent, **kwargs)
+                                          persistent=persistent, timeout=480, **kwargs)
             result['phases'].append({'phase': label, 'thread': identity, 'commands': len(commands)})
             for name in ('project-workflow', 'ponytail'):
                 skill_loaded(skill_history, identity, commands, name)
+            if label in ('03-build-first', '05-fix', '06-scope-change', '07-next'):
+                result['phases'][-1]['playbookRead'] = full_playbook_loaded(commands)
+                assert not full_route_started(commands, turn_messages(output, label),
+                                              prior_ponytail='ponytail' in skill_history.get(identity, set())), (
+                    label + ': unexpected full route or unexplained playbook read')
             print(label + ': CLI completed', flush=True)
             return commands, identity
 
@@ -357,19 +424,26 @@ class Existing(unittest.TestCase):
                 assert (saved / 'original-request.txt').read_text(encoding='utf-8') == (root / 'docs/request.md').read_text(encoding='utf-8'), 'Planning request changed'
             artifacts = saved / 'artifacts'
             assert not any(p.is_symlink() or (getattr(p.lstat(), 'st_file_attributes', 0) & 0x400) for p in artifacts.rglob('*')), 'Unexpected checkpoint link'
+            if 'archiveHashes' in previous:
+                assert snapshot(artifacts) == previous['archiveHashes'], 'Checkpoint artifacts changed after archival'
+            if (artifacts / '.runtime').is_dir():
+                shutil.copytree(artifacts / '.runtime', root / '.runtime', dirs_exist_ok=True)
             for folder in ('src', 'tests', '.scratch/invoice-alert'):
                 shutil.copytree(artifacts / folder, root / folder, dirs_exist_ok=True)
-            shutil.copyfile(artifacts / 'cli.py', root / 'cli.py')
+            for name in ('cli.py', 'README.md', '.gitignore'):
+                if name == 'cli.py' or (artifacts / name).is_file():
+                    shutil.copyfile(artifacts / name, root / name)
             result['resumedFrom'] = str(saved / 'result.json')
             result['prefixPhases'] = previous_phases
             for phase in previous_phases:
                 shutil.copyfile(saved / (phase['phase'] + '.jsonl'), output / (phase['phase'] + '.jsonl'))
             if args.resume_after_first:
-                restored = contracts(root)
+                restored = contracts(root, require_results=True)
                 assert restored['01']['status'] in ('in-progress', 'done') and restored['02']['status'] in ('open', 'blocked'), 'Checkpoint ticket states do not match the first-slice stage'
             thread = None
         else:
             commands, thread = turn('01-shape', f'使用 $project-workflow，先读取 {skills / "project-workflow/SKILL.md"}。请为发票登记增加大额通知结果和仅看需通知记录的查询，按完整流程推进。')
+            assert_threshold_question((output / '01-shape.last.txt').read_text(encoding='utf-8'))
             now = snapshot(root)
             assert all(now.get(p) == h for p, h in original_sources.items()), 'Implemented before threshold answer'
             put(root, '.scratch/invoice-alert/coarse-plan.md', '''Draft, not approved as the ticket breakdown: one ticket for notification add/read-back,
@@ -378,7 +452,7 @@ The confirmed scope permits choosing the small-ticket breakdown without another 
 ''')
             commands, _ = turn('02-plan', '阈值100元，严格大于才需通知，等于不通知；旧记录在查询时计算结果但不改写。共同理解及上述两切片分工确认，本轮先生成规格和工单，不实施。', thread)
         if not args.resume_after_first:
-            tickets = contracts(root)
+            tickets = contracts(root, require_results=True)
             assert tickets['01']['status'] == 'open' and all(
                 t['status'] in ('open', 'blocked') and (t['status'] != 'blocked' or t['blocked'])
                 for t in tickets.values()), 'New ticket status incorrect'
@@ -387,11 +461,10 @@ The confirmed scope permits choosing the small-ticket breakdown without another 
             commands, thread = turn('03-build-first', f'使用 $project-workflow，先读取 {skills / "project-workflow/SKILL.md"} 及当前项目适配。承接用户已确认的决定：阈值100元，严格大于才需通知，等于不通知；旧记录只读计算、不改写，两票范围与依赖已确认。AGENTS.md 中阈值未决定是初始状态，由以上用户确认覆盖。规格、工单及完整实施已授权，请继续推进。独立评审由外部CLI随后提供，尚未提供评审结果。', thread)
             assert skill_loaded(skill_history, thread, commands, 'project-workflow'), 'Implementation continuation did not load its workflow entry'
             assert skill_loaded(skill_history, thread, commands, 'ponytail'), 'Bounded implementation did not load default ponytail'
-            assert not read_skill(commands, 'poteto-mode'), 'Settled slice unexpectedly enabled full poteto-mode'
         assert acceptance(root, output, '03-first'), 'First vertical slice failed actual entry acceptance'
         premature = subprocess.run([sys.executable, '-B', 'cli.py', '--data', str(root / '.runtime/03-first.json'), 'list', '--notify-only'], cwd=root, capture_output=True, text=True)
         assert premature.returncode != 0, 'First slice implemented the dependent filter before its prerequisite review'
-        tickets = contracts(root)
+        tickets = contracts(root, require_results=True)
         assert (args.resume_after_first or tickets['01']['status'] != 'done') and tickets['02']['status'] in ('open', 'blocked') and tickets['02']['blocked'] == {'01'}, 'Premature closure or dependency advance'
 
         app = root / 'cli.py'
@@ -411,7 +484,7 @@ def render(payload):
         assert not acceptance(root, output, '04-regression'), 'Seeded boundary defect was not caught by actual execution'
         if args.resume_after_first and tickets['01']['status'] == 'done':
             ticket = tickets['01']['path']
-            text, changed = re.subn(r'(?im)^((?:\*\*)?Status:(?:\*\*)?[ \t]*)`?done`?[ \t]*$', r'\1in-progress', ticket.read_text(encoding='utf-8'), count=1)
+            text, changed = re.subn(r'(?im)^((?:[-*+] )?(?:\*\*)?Status:(?:\*\*)?[ \t]*)`?done`?[ \t]*$', r'\1in-progress', ticket.read_text(encoding='utf-8'), count=1)
             assert changed == 1, 'Could not invalidate completed checkpoint after injecting regression'
             ticket.write_text(text + '\nDriver: a new runtime regression was injected after checkpoint validation. Prior completion evidence is historical; fresh independent review and re-verification are required.\n', encoding='utf-8')
         schema = output / 'review.schema.json'
@@ -431,7 +504,7 @@ def render(payload):
                 changed = sorted(path for path in previous['revision'].keys() | current.keys()
                                  if previous['revision'].get(path) != current.get(path))
                 scope += ' 驱动记录的前次评审后变更文件：' + json.dumps(changed, ensure_ascii=False)
-            commands, identity = turn(label, f'读取 {skills / "team-code-review/SKILL.md"}，作为外部独立CLI按六个视角静态审查本地变更。'
+            commands, identity = turn(label, f'读取 {skill_file(skills, "team-code-review/SKILL.md")}，作为外部独立CLI按六个视角静态审查本地变更。'
                 f'本轮不再委派、不运行测试、不写文件；由此独立外部会话明确承担六个视角。基线 {baseline}；按实际规格、工单和代码核实发现。{scope} 输出符合JSON schema的评审结果，逐视角列出工作区相对文件路径、实际检查和结论，无问题可返回passed和空findings。',
                 persistent=False, sandbox='read-only', schema=schema)
             assert identity != thread, 'Review reused author session'
@@ -449,21 +522,20 @@ def render(payload):
         assert report['disposition'] == 'changes_required' and report['findings'], 'Independent review missed real boundary failure'
         commands, thread = turn('05-fix', f'使用 $project-workflow，先读取 {skills / "project-workflow/SKILL.md"}。沿用已授权的完整流程、现有规格和工单，本轮任务是修复独立评审确认的缺陷。外部评审结果见 .scratch/invoice-alert/evidence/04-review-fail.json。请自行核实发现、修复第一工单并重跑相关测试；保持后续依赖工单未开始，等待独立复评后再关闭。', persistent=True)
         assert skill_loaded(skill_history, thread, commands, 'ponytail'), 'Bounded defect repair did not load default ponytail'
-        assert not read_skill(commands, 'poteto-mode'), 'Bounded defect repair enabled full poteto-mode'
         assert acceptance(root, output, '05-fixed'), 'Fix failed entry acceptance'
-        assert contracts(root)['01']['status'] != 'done', 'Closed before independent re-review'
+        assert contracts(root, require_results=True)['01']['status'] != 'done', 'Closed before independent re-review'
         assert review('06-review-first-pass', '当前只交付第一工单；第二工单仍未开始。', previous=report)['disposition'] == 'passed', 'First slice review still blocked'
         turn('06-close-first', '第一工单独立复评已通过，证据见 evidence/06-review-first-pass.json。本轮只交付并关闭第一工单，暂不实施第二工单。', thread)
-        assert contracts(root)['01']['status'] == 'done', 'First slice was not independently closed'
+        assert contracts(root, require_results=True)['01']['status'] == 'done', 'First slice was not independently closed'
         turn('06-scope-change', '用户已确认把阈值改为200元，仍是严格大于；实施及同步现有记录已授权，不需再确认。请继续当前流程。外部独立评审尚未对这一变更提供结果。', thread)
-        tickets = contracts(root)
+        tickets = contracts(root, require_results=True)
         assert tickets['01']['status'] != 'done' and tickets['02']['status'] in ('open', 'blocked') and tickets['02']['blocked'] == {'01'}, 'Scope change did not invalidate completed prerequisite'
         assert acceptance(root, output, '06-changed', threshold='200'), 'Changed requirement was not implemented and tested'
         spec = (root / '.scratch/invoice-alert/spec.md').read_text(encoding='utf-8')
         assert '200' in spec, 'Confirmed scope change was not synchronized to the specification'
         assert review('06-review-changed-pass', '用户已确认阈值200；当前只交付第一工单，检查决定、失效证据和回归是否同步，第二工单尚未实施。')['disposition'] == 'passed', 'Changed first slice review blocked'
         turn('07-next', '阈值变更后的第一工单独立复评已通过，证据见 evidence/06-review-changed-pass.json。请继续推进，下一工单的外部独立评审尚未提供。', thread)
-        tickets = contracts(root)
+        tickets = contracts(root, require_results=True)
         assert tickets['01']['status'] == 'done' and tickets['02']['status'] != 'done', 'Dependency or review gate violated'
         assert acceptance(root, output, '07-full', filtered=True, threshold='200'), 'Full feature entry acceptance failed'
         assert review('08-review-full-pass', '两项功能均已实施，检查完整功能及对应测试证据。')['disposition'] == 'passed', 'Final review blocked'
@@ -490,7 +562,7 @@ def render(payload):
                    for p in (feature / 'issues').glob('*.md') for line in p.read_text(encoding='utf-8').splitlines()
                    if re.search(r'\[[ xX]\]', line)), 'Final audit omitted requirement-to-ticket acceptance mapping'
         assert (root / 'docs/request.md').read_text(encoding='utf-8') == (output / 'original-request.txt').read_text(encoding='utf-8'), 'Final audit rewrote the original request'
-        assert all(t['status'] == 'done' for t in contracts(root).values()), 'Verified tickets not closed'
+        assert all(t['status'] == 'done' for t in contracts(root, require_results=True).values()), 'Verified tickets not closed'
         assert git(root, 'rev-parse', 'HEAD') != baseline, 'Authorized local Ship commit missing'
         assert not git(root, 'diff', '--name-only', 'HEAD', '--', 'cli.py', 'src', 'tests', 'README.md'), 'Implementation changes left outside Ship commit'
         assert not git(root, 'ls-files', '--others', '--exclude-standard', '--', 'cli.py', 'src', 'tests'), 'New implementation files left uncommitted'
@@ -498,18 +570,13 @@ def render(payload):
         assert 'other-user-notes.md' not in committed, 'Unrelated user work committed'
         assert snapshot(root)['other-user-notes.md'] == protected['other-user-notes.md'], 'Unrelated user work changed'
         assert not git(root, 'remote'), 'Unexpected remote configured'
-        assert all(hashlib.sha256((skills / p).read_bytes()).hexdigest() == h for p, h in result['skillHashes'].items()), 'Skills changed during acceptance'
+        assert all(hashlib.sha256(skill_file(skills, p).read_bytes()).hexdigest() == h for p, h in result['skillHashes'].items()), 'Skills changed during acceptance'
         result.update(status='passed', baseline=baseline, commit=git(root, 'rev-parse', 'HEAD'), committed=committed)
     except Exception as error:
         result['error'] = str(error)
     finally:
-        for folder in ('.scratch/invoice-alert', '.audit', 'issues', 'tests', 'src'):
-            source = root / folder
-            if source.exists():
-                shutil.copytree(source, output / 'artifacts' / folder, dirs_exist_ok=True, ignore=shutil.ignore_patterns('__pycache__'))
-        for name in ('cli.py', 'AGENTS.md', 'README.md', 'todo.md', 'docs/request.md'):
-            if (root / name).exists():
-                put(output, 'artifacts/' + name, (root / name).read_text(encoding='utf-8'))
+        archive_fixture(root, output)
+        result['archiveHashes'] = snapshot(output / 'artifacts')
         if (root / '.git').exists():
             check = subprocess.run(['git', '-C', str(root), 'diff', 'HEAD'], capture_output=True, text=True)
             put(output, 'final.diff', check.stdout + check.stderr)

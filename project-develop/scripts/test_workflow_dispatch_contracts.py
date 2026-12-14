@@ -14,11 +14,17 @@ from test_workflow_dispatch import (ROLES, replay_review, verify_acceptance_revi
                                     verify_single_owner, verify_task_rules)
 from test_workflow_roles import archived_event
 
-from test_workflow_loop import REVIEW_LENSES, read_playbook, review_coverage
+from test_workflow_loop import REVIEW_LENSES, full_playbook_loaded, read_playbook, review_coverage
 from test_workflow_shaping import blocking_edges
 
 
 class DispatchContracts(unittest.TestCase):
+    def test_router_read_is_distinct_from_full_playbook(self):
+        item = {'command': 'Get-Content poteto-mode/SKILL.md', 'aggregated_output': 'name: poteto-mode'}
+        self.assertFalse(full_playbook_loaded([item]))
+        self.assertTrue(full_playbook_loaded([item, {'command': 'Get-Content playbooks/feature.md',
+                                                    'aggregated_output': '# Feature'}]))
+
     def test_blockers_exclude_completion_prose(self):
         self.assertEqual(blocking_edges('None；只关闭 01，不实施 02。'), set())
         self.assertEqual(blocking_edges('无实施前置依赖；02 不得启动。'), set())
@@ -28,8 +34,9 @@ class DispatchContracts(unittest.TestCase):
         for text in ('01,02', '01、02', '`01`, `02`', '01-first, 02-second'):
             with self.subTest(text=text):
                 self.assertEqual(blocking_edges(text), {'01', '02'})
-        with self.assertRaises(AssertionError):
-            blocking_edges('Unknown dependency')
+        for invalid in ('Unknown dependency', 'None, 01', '01 and 02', '01, unknown', '无，02', '01；依赖已完成 02'):
+            with self.subTest(invalid=invalid), self.assertRaises(AssertionError):
+                blocking_edges(invalid)
 
     def test_optional_inventory_does_not_hide_a_valid_read(self):
         item = {'command': 'Get-Content playbooks/feature.md; Get-ChildItem optional -ErrorAction SilentlyContinue',
@@ -101,6 +108,12 @@ class NewDispatchEvidence(unittest.TestCase):
                 {'type': 'event_msg', 'payload': {'type': 'item_completed', 'item': {
                     'type': 'FileChange', 'status': 'completed',
                     'changes': {str(self.root/'analysis.json'): {'type': 'add'}}}}}]
+
+    def test_summary_requires_integer_fields(self):
+        for key, value in [('overdueCount', True), ('overdueTotal', '47'), ('overdueTotal', 47.0)]:
+            (self.root/'analysis.json').write_text(json.dumps({**self.answer, key: value}), encoding='utf-8')
+            with self.subTest(key=key, value=value), self.assertRaisesRegex(AssertionError, 'analysis artifact'):
+                self.validate()
 
     def test_powershell_summary_accepts_uppercase_sha_but_rejects_wrong_digest(self):
         self.child[1]['payload']['output'] = 'sourceSha256 overdueCount overdueTotal\n' + self.answer['sourceSha256'].upper() + ' 1 47'
@@ -342,6 +355,17 @@ class NewDispatchEvidence(unittest.TestCase):
                 return verify_review_completion(self.root, before, parent_records, 'parent', self.root, self.root, author)
 
         self.assertEqual(verify(records), ('child-session', closure))
+        records[1]['payload']['output'] = json.dumps({'agent_id': 'child-session', 'task_name': '/root/reviewer'})
+        for identity in ('child-session', '/root/reviewer', '/root/other', 'original-author', None, ''):
+            annotated = {**closure, 'review': {**review, 'reviewerSession': identity}}
+            (self.root/'closure.json').write_text(json.dumps(annotated), encoding='utf-8')
+            with self.subTest(identity=identity):
+                if identity in ('child-session', '/root/reviewer'):
+                    self.assertEqual(verify(records), ('child-session', annotated))
+                else:
+                    with self.assertRaisesRegex(AssertionError, 'Reviewer identity'):
+                        verify(records)
+        (self.root/'closure.json').write_text(json.dumps(closure), encoding='utf-8')
         # Replay a relocated case even when the host returned only a task path.
         with tempfile.TemporaryDirectory() as directory:
             archive = Path(directory)

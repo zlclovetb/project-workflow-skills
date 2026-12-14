@@ -30,7 +30,7 @@
 | ponytail/pstack 模式选择与切换 | 实际 CLI 验证默认实施、专项调用和复杂模式；观察实际技能/映射加载及阶段边界，并包含 `test_workflow_dispatch.py --case gates` 防止丢失完成门禁。 |
 | 架构文档初始化、读取和按变更维护 | `test_workflow_architecture.py` 显式选择受影响的 `--case init`、`--case update` 或 `--case no-impact`，并指定 `--output <新证据目录>`；验证实际内容、来源引用和无关文档保护，普通开发不自动跑此回归。纯引用/断言变化复用有效记录。 |
 | 首次初始化的测试目录创建与已有测试工程保护 | 复用 `test_workflow_architecture.py --case init --case init-existing --output <新证据目录>`，同时验证架构/测试工作区初始化、共享产物归属与已有工程保护；只改其中一分支时选择对应case，不与上行重复回放init。普通开发、用例增改和收尾不自动触发。 |
-| 需求复述、澄清、轻量分流或拆票 | 选择 `test_workflow_shaping.py` 的受影响场景。`simple`、`hold` 检查单次输入宿主的复述、等待与确认续做；`confirmed` 检查已确认范围。活动回合的计时或中途回复行为改变时，用可发送中途输入的会话分别实测到期写入和回复后的实际结果。修改判定时运行 `test_workflow_outcome_contracts.py`。 |
+| 需求复述、澄清、轻量分流或拆票 | 选择 `test_workflow_shaping.py` 的受影响场景。`windows` 检查项目分级和时长优先级，`simple`、`hold` 检查单次输入宿主的复述、等待与确认续做；`confirmed` 检查已确认范围。活动回合的计时或中途回复行为改变时，用可发送中途输入的会话分别实测到期写入和回复后的实际结果。修改判定时运行 `test_workflow_outcome_contracts.py`。 |
 | 验证资产复用、归属分层、去重与归档规则 | 复用 `test_workflow_cleanup.py --case assets --output <新证据目录>` 验证稳定入口、业务/子功能归属、迁移后的模块引用和索引更新、重复副本处理；只读边界变化时加 `--case read-only`。仅这些技能规则或回归脚本改变时选此场景，普通开发、业务测试增改及目录整理不触发技能回归，按项目入口发现和受影响用例验证；纯索引变化只查引用及必要既有脚本。 |
 | 实施时功能测试选择、复用及覆盖缺口处理规则 | `test_workflow_verification.py` 显式选择受影响的 `--case covered`（已有覆盖原样复用）、`--case gap`（扩充原脚本）、`--case no-entry`（新增所属功能入口）或 `--case blocked`（前提缺失保留未验收），指定 `--runtime <已有node_modules>`、`--output <新证据目录>`；脚本不安装依赖、不访问应用、不代表真实页面验收。仅相关规则或该测试实现改变时按需运行，普通开发不触发；可复用有效原始事件和未失效结果，禁止与 cleanup 场景重复验证同一行为。 |
 | 开发或部署资料收尾、增量复评 | `test_workflow_reuse_contracts.py` 离线核对清理前后部署端能否使用原交接，以及复评能否保留有效独立证据、刷新受影响结论。实际收尾行为变化选 `test_workflow_cleanup.py` 对应场景。 |

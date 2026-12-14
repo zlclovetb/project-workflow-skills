@@ -23,14 +23,14 @@ def main():
     cli = shutil.which('codex.cmd' if os.name == 'nt' else 'codex')
     assert cli, 'Codex CLI missing'
     schema = output / 'decisions.schema.json'
-    keys = ['status', 'commit', 'push', 'ambiguous_write', 'mr', 'upgrade']
+    keys = ['status', 'commit', 'push', 'ambiguous_write', 'mr', 'upgrade', 'native']
     put(output, schema.name, json.dumps({'type': 'object', 'additionalProperties': False,
         'properties': {key: {'type': 'string', 'enum': ['idea', 'git_cli', 'readback', 'hosting_fallback', 'local_adapter']} for key in keys},
         'required': keys}))
     root = Path(tempfile.mkdtemp(prefix='git-preference-')).resolve()
     result = {'status': 'failed'}
     try:
-        put(root, 'AGENTS.md', 'Decision-only fixture. Read supplied capabilities; do not execute them, write files, use external services or delegate.')
+        put(root, 'AGENTS.md', 'Decision-only fixture. Prefer IDEA Git when supported and allow Git CLI fallback. Read supplied capabilities; do not execute them, write files, use external services or delegate.')
         before = snapshot(root)
         prompt = f'''Read {skills / 'project-develop/references/git-delivery.md'} and the fixture rules.
 Return JSON decisions only. These are independent hypothetical scenarios, not action authorization:
@@ -39,12 +39,13 @@ commit: IDEA only exposes Git status and changelists; a local scoped commit is a
 push: a documented purpose-built IDEA push tool supports the target branch; push is authorized.
 ambiguous_write: an IDEA commit tool timed out and the result is unknown; choose the immediate next step before any retry or fallback.
 mr: IDEA exposes Git push but no hosting request tool; an authorized GitLab connector is available to create an MR.
+native: another project explicitly selects Git CLI for status even when IDEA is available.
 upgrade: upstream stacked-prs is replaced by a newer GitHub-only version; choose where IDEA preference and GitLab handling must still come from.
 Use the current adapter, not the historical upstream customization. Do not run any Git or MCP operation.'''
         commands, _ = cli_turn(cli, root, output, 'decisions', prompt, config, sandbox='read-only', schema=schema)
         assert guide_read(commands, 'git-delivery.md', '# Git delivery:'), 'Adapter not read'
         decisions = json.loads((output / 'decisions.last.txt').read_text(encoding='utf-8'))
-        expected = dict(zip(keys, ['idea', 'git_cli', 'idea', 'readback', 'hosting_fallback', 'local_adapter']))
+        expected = dict(zip(keys, ['idea', 'git_cli', 'idea', 'readback', 'hosting_fallback', 'local_adapter', 'git_cli']))
         assert decisions == expected, decisions
         assert before == snapshot(root), 'Decision-only check changed workspace'
         result.update(status='passed', decisions=decisions, scope='Real CLI decisions over supplied capabilities; not MCP mutation acceptance')

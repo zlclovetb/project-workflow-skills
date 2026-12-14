@@ -65,7 +65,7 @@ python '<本技能目录>/scripts/tomcat_deploy.py' status --config docs/deploym
 python '<本技能目录>/scripts/tomcat_deploy.py' plan --config docs/deployment.json --environment test --application application --handoff .project-workflow/handoff.json --output .project-workflow/plans/release.json
 ```
 
-部署已有外部构建产物时可省略 `--handoff`，但需按项目发布规程核对发布证据。开发与部署串联时必须提供[开发交接](../../project-workflow/references/handoff.md)。计划会验证所选产物及开发交接，并将 WAR 固定为计划旁的 `artifacts/<sha256>.war`；记录配置、环境、上下文、检查项、运行基线和校验值。按验收编号交接时，执行前还会复验规格、原始结果记录及其证据。计划输出文件不覆盖，配置/交接/计划或快照变化须重新生成计划并重新审阅。
+部署已有外部构建产物时可省略 `--handoff`，但需按项目发布规程核对发布证据。开发与部署串联时必须提供[WAR 开发交接](tomcat-handoff.md)。计划会验证所选产物及开发交接，并将 WAR 固定为计划旁的 `artifacts/<sha256>.war`；记录配置、环境、上下文、检查项、运行基线和校验值。按验收编号交接时，执行前还会复验规格、原始结果记录及其证据。计划输出文件不覆盖，配置/交接/计划或快照变化须重新生成计划并重新审阅。
 
 交接证据必须是可读取且内容非空的本地文件，路径相对配置中的项目根目录，也接受本机绝对路径；不读取 URL 或网络共享。计划绑定证据哈希，执行前重新校验，修改或删除证据会阻止 PUT。旧的带交接计划须重新生成以记录证据哈希；未使用交接且配置未变的已有计划仍按原契约校验。
 

@@ -70,3 +70,9 @@ module.exports = async page => {
 ~~~
 
 先等待页面控件及关联脚本就绪，再点击真实入口。参数测试在 finally 中恢复约定值并读回。采集日志时保留步骤和错误类别，隐藏凭据及无关业务内容。测试失败后先核对请求和控件定位，再决定是否修复产品代码。
+
+## 运行与桌面操作边界
+
+Use the maintained non-desktop interface for service lifecycle operations. A missing tool action calls for the recovery process under the installed `project-develop/references/skill-dispatch.md#autonomous-execution-and-minimal-handoff`.
+
+For other explicitly authorized desktop tasks, a mismatched window/screenshot permits at most one fresh target discovery per task. If still inconsistent, stop desktop input and continue non-desktop investigation; resetting the session or reconstructing a controller does not reset the budget. User Escape/cancellation stops desktop control immediately. Prefer structured APIs and project scripts for repeatable development operations; do not broaden saved app permissions to suppress prompts.

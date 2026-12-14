@@ -2,6 +2,12 @@
 
 本仓库保存 `project-workflow`、`project-develop` 和 `project-deploy` 的可恢复版本。[架构与入口](docs/architecture/README.md) · [测试与产物](Playwright-tests/README.md)
 
+## 项目选项
+
+在采用工作流的项目中按需配置 AGENTS.md。已有项目无需迁移。写入 `需求确认窗口：分级` 可启用按任务风险选择时长，也可以指定固定正时长，例如 `需求确认窗口：2 分钟`。只有能保持活动回合、接收纠正的宿主才自动计时。暂停、必答项及外部操作授权沿用[需求确认规则](project-develop/references/skill-dispatch.md#requirement-readback)。
+
+项目可指定 Git 工具优先级及允许的回退方式。需要严格核对 Codex 模型参数时按[角色与宿主适配](project-develop/product-dev-rules/docs/agents/roles.md#codex-用户级派发检查)登记；初始化不默认改变全局配置。
+
 ## 首次基线
 
 `baseline-before-generalization` 保存 2026-12-04 从用户级安装目录导入的三个技能，包含角色配置、产品共享规则、脚本和测试夹具。生成的 Python 缓存不随版本保存。仓库工作区和用户级安装目录分别维护，在仓库中切换版本不会改变当前安装。

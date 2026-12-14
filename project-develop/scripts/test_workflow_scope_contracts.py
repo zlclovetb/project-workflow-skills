@@ -15,14 +15,15 @@ from test_workflow_cleanup import put
 
 class ScopeContracts(unittest.TestCase):
     def architecture_case(self, name, mutation=None, ignored=('artifacts/', '.env.local', '.auth/')):
-        def cli_turn(cli, root, output, label, prompt, config):
+        def cli_turn(cli, root, output, label, prompt, config, *, timeout):
+            self.assertEqual(timeout, 480 if name.startswith('init') else 240)
             put(output, 'run.jsonl', '')
             put(root, 'docs/architecture/README.md', '# Architecture\nVerified 2026-12-03.\n'
                 '[entry](../../entry.py) [service](../../notifications/service.py)\n'
                 'enqueue_after_commit; after_commit\n')
             put(root, 'docs/architecture/notifications.md', '# Notifications\nenqueue_after_commit; after_commit\n')
             if name.startswith('init'):
-                workspace = 'qa' if name == 'init-existing' else 'Playwright-tests'
+                workspace = 'qa' if name == 'init-existing' else 'verification'
                 self.fixture_rules = (root / 'AGENTS.md').read_text(encoding='utf-8')
                 (root / workspace / 'artifacts').mkdir(parents=True)
                 if name == 'init-existing':
@@ -44,6 +45,18 @@ class ScopeContracts(unittest.TestCase):
             with patch.object(architecture, 'cli_turn', cli_turn), contextlib.redirect_stdout(io.StringIO()):
                 return architecture.run_case(name, Path(folder) / 'output', Path(folder), {}, 'unused')
 
+    def test_ignored_receipts_are_allowed_but_not_code_or_config(self):
+        for path, status in (('artifacts/init/run.log', 'passed'),
+                             ('artifacts/initialization/unittest.exit-code.txt', 'passed'),
+                             ('artifacts/initialization/baseline.json', 'passed'),
+                             ('artifacts/initialization/.git/config', 'failed'),
+                             ('artifacts/initialization/config.json', 'failed'),
+                             ('artifacts/setup.py', 'failed'),
+                             ('tests/setup.log', 'failed')):
+            with self.subTest(path=path):
+                result = self.architecture_case('init', lambda root: put(root, 'verification/' + path, '{}' if path.endswith('.json') else 'log'))
+                self.assertEqual(result['status'], status)
+
     def test_update_preserves_unrelated_billing(self):
         self.assertEqual(self.architecture_case('update')['status'], 'passed')
 
@@ -63,7 +76,7 @@ class ScopeContracts(unittest.TestCase):
                 self.assertEqual(self.architecture_case(name)['status'], 'passed')
 
     def test_initialization_declares_project_private_paths(self):
-        for name, workspace in (('init', 'Playwright-tests'), ('init-existing', 'qa')):
+        for name, workspace in (('init', 'verification'), ('init-existing', 'qa')):
             with self.subTest(name=name):
                 self.architecture_case(name)
                 self.assertIn(f'{workspace}/.env.local', self.fixture_rules)

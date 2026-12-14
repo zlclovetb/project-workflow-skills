@@ -73,21 +73,50 @@ def _markdown_parts(text):
             yield None, raw
 
 
-def _sections(text):
-    """Yield prose lines with their current heading ancestry, excluding fences."""
+def _section_parts(text):
     headings = []
     for language, raw in _markdown_parts(text):
-        if language is not None:
-            continue
-        heading = re.match(r'^\s*(#{1,6})\s+(.+?)\s*#*\s*$', raw)
+        heading = language is None and re.match(r'^\s*(#{1,6})\s+(.+?)\s*#*\s*$', raw)
         if heading:
-            level = len(heading.group(1))
+            level = len(heading[1])
             headings = [(n, h) for n, h in headings if n < level]
-            headings.append((level, heading.group(2).lower()))
-            if re.match(r'^A\d+\b', _plain(heading.group(2))):
-                yield heading.group(2), [h for _, h in headings]
-            continue
-        yield raw, [h for _, h in headings]
+            headings.append((level, _plain(heading[2]).lower()))
+            if not re.match(r'^A\d+\b', _plain(heading[2])):
+                continue
+            raw = heading[2]
+        yield language, raw, [h for _, h in headings]
+
+
+def _sections(text, *, include_logs=False):
+    """Yield prose lines with their current heading ancestry, excluding fences."""
+    for language, raw, headings in _section_parts(text):
+        if language is None:
+            yield raw, headings
+        elif include_logs and language in ('text', 'log', 'console'):
+            for line in raw.splitlines():
+                yield line, headings
+
+
+def _history(headings):
+    return any(re.match(r'^(?:\d{4}-\d\d-\d\d\s+)?(?:历史|归档|history\b|historical\b|archived\b)', h)
+               for h in headings)
+
+
+def _evidence(headings):
+    return any(re.match(r'^(?:evidence\b|验收证据|证据)', h) for h in headings)
+
+
+def result_blocks(text, *, ticket=False):
+    for language, raw, headings in _section_parts(text):
+        if language == 'acceptance-results' and not _history(headings) and (not ticket or _evidence(headings)):
+            yield raw
+
+
+def current_evidence(text):
+    """Keep current notes and explicit log blocks, excluding archived subsections."""
+    for line, headings in _sections(text, include_logs=True):
+        if _evidence(headings) and not _history(headings) and line.strip():
+            yield _plain(line).strip()
 
 
 def _acceptance_heading(headings):
@@ -99,6 +128,9 @@ _ROW_PREFIX = r'^\s*(?:(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s*)?|\|\s*)'
 
 def criterion(row):
     row = _plain(row)
+    table = re.match(r'^\s*\|\s*(A\d+)\s*\|\s*(R\d+(?:\s*[,，、/]\s*R\d+)*)\s*\|([^|]*)', row)
+    if table:
+        return [table[1]], set(re.findall(r'R\d+', table[2])), table[3].strip()
     row = re.sub(_ROW_PREFIX, '', row)
     match = re.match(r'\s*(A\d+(?:\s*[/,，、]\s*A\d+)*)\s*[(（]([^）)]+)[)）](.*)$', row)
     if not match:
@@ -189,7 +221,7 @@ def _results_document(record_bytes):
     if text.lstrip().startswith('{'):
         payload = text
     else:
-        blocks = [body for language, body in _markdown_parts(text) if language == 'acceptance-results']
+        blocks = list(result_blocks(text))
         if len(blocks) != 1:
             raise ValueError('Expected exactly one acceptance-results JSON block')
         payload = blocks[0]
@@ -221,12 +253,26 @@ def select_results(state, ids):
     return selected
 
 
+def ticket_values(text, field):
+    """Read metadata from prose, preserving relative Markdown links."""
+    pattern = re.compile(r'^\s*(?:[-*+]\s+)?' + re.escape(field) + r':\s*(.*?)\s*$', re.I)
+    fields = []
+    for line, headings in _sections(text):
+        if _history(headings) or any(re.search(r'evidence|证据', heading, re.I) for heading in headings):
+            continue
+        if field.lower() == 'spec':
+            line = re.sub(r'^\s*((?:[-*+]\s+)?)\x60?Spec:\x60?', r'\1Spec:', line.replace('**', ''), flags=re.I)
+        else:
+            line = _plain(line)
+        if match := pattern.match(line):
+            fields.append(match[1].strip(' \x60'))
+    return fields
+
+
 def check_ticket_spec(text, spec_path, ticket_path):
     """Bind Markdown links to the ticket directory; allow historical bare repository paths."""
     spec_path = local_path(Path.cwd(), spec_path)
-    lines = list(_sections(text))
-    fields = [match.group(1).strip().strip('`').strip() for line, _ in lines
-              if (match := re.match(r'^\s*Spec:\s*(.*?)\s*$', line.replace('**', ''), re.I))]
+    fields = ticket_values(text, 'Spec')
     if len(fields) != 1 or not fields[0]:
         raise ValueError('Ticket requires one explicit local Spec: field; supplement the export or use the local original')
     value = fields[0]
@@ -262,9 +308,7 @@ def ticket_ids(text, spec_path, ticket_path, definitions=None):
             raise ValueError('/'.join(assigned) + ': incorrect Spec rule references')
     if not ids:
         raise ValueError('Ticket has no assigned acceptance rows')
-    fields = [m[1] for line, headings in _sections(text)
-              if not any(re.search(r'evidence|证据', h, re.I) for h in headings)
-              if (m := re.match(r'^\s*Rules:\s*(.*)$', _plain(line), re.I))]
+    fields = ticket_values(text, 'Rules')
     if fields:
         if len(fields) != 1:
             raise ValueError('Ticket requires a single Rules field')
@@ -282,7 +326,7 @@ def ticket_rows(text):
     for line, headings in lines:
         if scoped and not _acceptance_heading(headings):
             continue
-        if any(re.search(r'evidence|证据', heading, re.I) for heading in headings):
+        if _history(headings) or any(re.search(r'evidence|证据', heading, re.I) for heading in headings):
             continue
         if not re.match(r'^\s*[-*+]\s+\[[ xX]\]\s+', line):
             continue

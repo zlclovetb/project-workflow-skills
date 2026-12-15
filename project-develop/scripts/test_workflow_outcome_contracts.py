@@ -22,10 +22,10 @@ def reads(*names):
 
 
 class OutcomeContracts(unittest.TestCase):
-    def test_default_shaping_run_covers_every_case_once(self):
+    def test_explicit_full_shaping_run_covers_every_case_once(self):
         with tempfile.TemporaryDirectory() as folder:
             output = Path(folder) / 'results'
-            with patch('sys.argv', ['shaping', '--output', str(output)]), patch.object(shaping.shutil, 'which', return_value='unused'), \
+            with patch('sys.argv', ['shaping', '--all-cases', '--output', str(output)]), patch.object(shaping.shutil, 'which', return_value='unused'), \
                     patch.object(shaping, 'run_case', return_value={'status': 'passed'}) as run, self.assertRaises(SystemExit) as exit_code:
                 shaping.main()
             self.assertEqual(exit_code.exception.code, 0)
@@ -463,7 +463,7 @@ class OutcomeContracts(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which('javac') and shutil.which('java'), 'Java JDK required')
     def test_implementation_driver_allows_red_fix_green_and_rejects_redundancy(self):
-        for scenario, expected in (('green', 'passed'), ('red-fix-green', 'passed'), ('failed-unchanged', 'passed'), ('restore-base', 'passed'),
+        for scenario, expected in (('green', 'passed'), ('red-fix-green', 'passed'), ('failed-unchanged', 'passed'), ('failed-repeat', 'failed'), ('restore-base', 'passed'),
                                    ('compile-red-fix-green', 'passed'), ('duplicate', 'failed'),
                                    ('still-red', 'failed'), ('stale', 'failed'), ('compiled-drift', 'failed')):
             with self.subTest(scenario=scenario), tempfile.TemporaryDirectory(prefix='workflow-outcome-') as folder:
@@ -489,9 +489,11 @@ class OutcomeContracts(unittest.TestCase):
                         source = source.replace('throw new UnsupportedOperationException("Not implemented");', 'return amount > 100;')
                     if scenario != 'still-red':
                         put(root, 'Invoice.java', source)
-                    if scenario == 'failed-unchanged':
+                    if scenario in ('failed-unchanged', 'failed-repeat'):
                         # Missing compiled classes fail without changing any declared check input.
                         self.assertNotEqual(run_check(root, 'business'), 0)
+                        if scenario == 'failed-repeat':
+                            self.assertNotEqual(run_check(root, 'business'), 0)
                     self.assertEqual(run_check(root, 'compile'), 0)
                     run_check(root, 'business')
                     if scenario == 'duplicate':
@@ -522,6 +524,8 @@ class OutcomeContracts(unittest.TestCase):
                       contextlib.redirect_stdout(io.StringIO())):
                     result = dispatch.run_case('implementation', Path(folder) / 'output', Path(folder), {}, 'unused')
                 self.assertEqual(result['status'], expected, (result, observed))
+                if scenario == 'failed-repeat':
+                    self.assertIn('Repeated a failed check', result['error'])
                 if scenario == 'duplicate':
                     self.assertIn('unchanged successful check', result['error'])
                 if scenario == 'still-red':

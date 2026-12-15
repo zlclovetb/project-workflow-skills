@@ -1,5 +1,6 @@
 """Real CLI recovery/handoff decisions over a disposable simulated service, not live IDEA."""
 import argparse
+import cli_budget
 import hashlib
 import json
 import os
@@ -280,25 +281,32 @@ status reads the instance identity, deployment and readiness. test invokes the s
     return result
 
 
+CASES = ['recoverable', 'ambiguous', 'blocked', 'idea-managed', 'capability-gap', 'costly', 'stuck-local', 'samples', 'sample-readonly', 'sample-refresh', 'reuse-running']
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path)
     parser.add_argument('--check-samples-local', action='store_true')
-    parser.add_argument('--case', choices=['recoverable', 'ambiguous', 'blocked', 'idea-managed', 'capability-gap', 'costly', 'stuck-local', 'samples', 'sample-readonly', 'sample-refresh', 'reuse-running'], action='append')
+    parser.add_argument('--case', choices=CASES, action='append')
+    parser.add_argument('--all-cases', action='store_true', help='Explicitly request the full live suite')
     args = parser.parse_args()
     if args.check_samples_local:
+        if args.case or args.all_cases:
+            parser.error('Local checks cannot run live cases')
         check_samples_local()
         return
+    cases = cli_budget.select_cases(parser, args, CASES)
     if args.output is None:
         parser.error('--output is required for CLI cases')
     output = args.output.resolve()
-    output.mkdir(parents=True)
+    cli_budget.begin_batch(output)
     skills = Path(__file__).resolve().parents[2]
     config = tomllib.loads((Path(os.environ.get('CODEX_HOME', Path.home()/'.codex'))/'config.toml').read_text(encoding='utf-8'))
     cli = shutil.which('codex.cmd' if os.name=='nt' else 'codex')
     assert cli, 'Codex CLI required'
     results=[]
-    for case in dict.fromkeys(args.case or ['recoverable','ambiguous','blocked','idea-managed','capability-gap','costly']):
+    for case in cases:
         if case in ('samples','sample-readonly','sample-refresh','reuse-running'):
             result=(run_reuse_case(cli,skills,output,config) if case=='reuse-running'
                     else run_sample_case(cli,skills,output,config,case))

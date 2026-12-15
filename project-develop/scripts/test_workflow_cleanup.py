@@ -1,5 +1,6 @@
 """Run real Codex CLI cleanup scenarios against disposable files, never a live app."""
 import argparse
+import cli_budget
 import hashlib
 import importlib.util
 import json
@@ -130,7 +131,8 @@ Release artifacts, handoff, deployment plans, execution state and other-task loc
             args += ['-c', f'mcp_servers.{server}.enabled=false']
         args += ['exec', '--ephemeral', '--sandbox', 'workspace-write', '--json', '--skip-git-repo-check',
                  '--output-last-message', str(output / (name + '.last.txt'))]
-        if model:
+        model = model or os.environ.get('WORKFLOW_TEST_MODEL') or config.get('model', 'default')
+        if model != 'default':
             args += ['-m', model]
         args += ['-']
         command = [cli, *args]
@@ -147,18 +149,8 @@ Release artifacts, handoff, deployment plans, execution state and other-task loc
             env.pop(key, None)
         result['sandbox'] = 'workspace-write; windows elevated on Windows; approvals never'
         stdout_path = output / (name + '.jsonl')
-        with stdout_path.open('w', encoding='utf-8') as stdout, (output / (name + '.stderr.txt')).open('w', encoding='utf-8') as stderr:
-            process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=stdout, stderr=stderr,
-                                       text=True, encoding='utf-8', errors='replace', cwd=root, env=env)
-            try:
-                process.communicate(prompt, timeout=240)
-            except subprocess.TimeoutExpired:
-                if os.name == 'nt':
-                    subprocess.run(['taskkill.exe', '/PID', str(process.pid), '/T', '/F'], capture_output=True)
-                else:
-                    process.kill()
-                process.wait(timeout=15)
-                raise
+        process = cli_budget.run_cli(command, root, env, prompt,
+                                     stdout_path, output / (name + '.stderr.txt'), model)
         result['cliExit'] = process.returncode
         assert process.returncode == 0, f'CLI exit {process.returncode}; inspect stderr/events'
         events = [json.loads(line) for line in stdout_path.read_text(encoding='utf-8').splitlines() if line.strip()]
@@ -241,20 +233,25 @@ Release artifacts, handoff, deployment plans, execution state and other-task loc
     return result
 
 
+CASES = ['entry', 'handoff', 'deploy', 'read-only', 'assets']
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--cli', default='codex.cmd' if os.name == 'nt' else 'codex')
     parser.add_argument('--model')
-    parser.add_argument('--case', action='append', choices=['entry', 'handoff', 'deploy', 'read-only', 'assets'])
+    parser.add_argument('--case', action='append', choices=CASES)
+    parser.add_argument('--all-cases', action='store_true', help='Explicitly request the full live suite')
     args = parser.parse_args()
+    cases = cli_budget.select_cases(parser, args, CASES)
     cli = shutil.which(args.cli)
     assert cli, 'Codex CLI not found'
     output = args.output.resolve()
-    output.mkdir(parents=True)
+    cli_budget.begin_batch(output)
     skill_root = Path(__file__).resolve().parents[2]
     results = []
-    for name in dict.fromkeys(args.case or ['entry', 'handoff', 'deploy', 'read-only']):
+    for name in cases:
         result = run_case(name, cli, skill_root, output, args.model)
         results.append(result)
         if result['status'] != 'passed':

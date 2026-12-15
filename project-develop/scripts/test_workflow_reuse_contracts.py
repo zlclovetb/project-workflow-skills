@@ -16,9 +16,9 @@ from test_workflow_loop import REVIEW_LENSES, incremental_coverage, record_revie
 
 class EvidenceDirectory(unittest.TestCase):
     def test_cli_drivers_preserve_a_previous_run_before_launching_work(self):
-        drivers = {'test_git_delivery_preference': [], 'test_stacked_delivery': [],
-                   'test_workflow_shaping': [], 'test_workflow_loop': [],
-                   'test_workflow_cleanup': [], 'test_workflow_autonomy': [],
+        drivers = {'test_git_delivery_preference': [], 'test_stacked_delivery': ['--case', 'gitlab'],
+                   'test_workflow_shaping': ['--case', 'simple'], 'test_workflow_loop': [],
+                   'test_workflow_cleanup': ['--case', 'entry'], 'test_workflow_autonomy': ['--case', 'recoverable'],
                    'test_workflow_dispatch': ['--case', 'review'],
                    'test_workflow_architecture': ['--case', 'init']}
         for name, options in drivers.items():
@@ -161,8 +161,10 @@ class CleanupHandoff(unittest.TestCase):
             def __init__(process, command, **kwargs):
                 process.root = Path(kwargs['cwd'])
                 process.stdout = kwargs['stdout']
+                prompt = (output / 'handoff.prompt.txt').read_text(encoding='utf-8')
+                self.assertEqual(kwargs['stdin'].read().decode('utf-8'), prompt)
 
-            def communicate(process, prompt, timeout):
+            def communicate(process, timeout):
                 for source, destination in (('reusable.ps1', 'scripts/reusable.ps1'),
                                             ('evidence.md', 'docs/acceptance/evidence.md')):
                     put(process.root, destination, (process.root / '.scratch/current' / source).read_text(encoding='utf-8'))
@@ -173,12 +175,13 @@ class CleanupHandoff(unittest.TestCase):
                 for command in ('read project-develop/SKILL.md', 'read skill-dispatch.md'):
                     process.stdout.write(json.dumps({'type': 'item.completed', 'item': {
                         'type': 'command_execution', 'command': command, 'exit_code': 0}}) + '\n')
+                process.stdout.write(json.dumps({'type': 'turn.completed'}) + '\n')
                 process.stdout.flush()
 
         output = self.root / ('invalid-cleanup' if invalidate else 'valid-cleanup')
         output.mkdir()
         with patch('test_workflow_cleanup.subprocess.Popen', LocalCleanup), contextlib.redirect_stdout(io.StringIO()):
-            return run_case('handoff', 'unused-local-cli', Path(__file__).resolve().parents[2], output, None)
+            return run_case('handoff', 'unused-local-cli', Path(__file__).resolve().parents[2], output, 'mock-sol')
 
     def test_normal_cleanup_path_consumes_handoff_on_both_sides(self):
         result = self.cleanup_case()

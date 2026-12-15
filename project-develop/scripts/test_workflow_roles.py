@@ -1,5 +1,6 @@
 """Opt-in real Codex CLI role/model and project-workflow -> pstack regression."""
 import argparse
+import cli_budget
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
@@ -221,7 +222,7 @@ def child_thread(home, parent, agent_path):
     return next(iter(matches))
 
 
-def invoke(cli, config, root, output, prompt, model, effort, timeout):
+def invoke(cli, config, root, output, prompt, model, effort):
     prompt = checkout_prompt(prompt)
     args = [cli, '-C', str(root), '-a', 'never', '-c', 'sandbox_mode="workspace-write"',
             '-c', f'model_reasoning_effort="{effort}"', '-c', 'agents.enabled=true', '-m', model]
@@ -239,18 +240,8 @@ def invoke(cli, config, root, output, prompt, model, effort, timeout):
         env.pop(key, None)
     put(output, 'prompt.txt', prompt)
     put(output, 'invocation.json', json.dumps({'argv': args, 'model': model, 'effort': effort}, ensure_ascii=False, indent=2))
-    with (output / 'events.jsonl').open('w', encoding='utf-8') as stdout, (output / 'stderr.txt').open('w', encoding='utf-8') as stderr:
-        process = subprocess.Popen(command, cwd=root, env=env, stdin=subprocess.PIPE, stdout=stdout,
-                                   stderr=stderr, text=True, encoding='utf-8')
-        try:
-            process.communicate(prompt, timeout=timeout)
-        except subprocess.TimeoutExpired:
-            if os.name == 'nt':
-                subprocess.run(['taskkill.exe', '/PID', str(process.pid), '/T', '/F'], capture_output=True)
-            else:
-                process.kill()
-            process.wait(timeout=20)
-            raise
+    process = cli_budget.run_cli(command, root, env, prompt,
+                                 output / 'events.jsonl', output / 'stderr.txt', model)
     assert process.returncode == 0, ('CLI failed', process.returncode)
     events = [json.loads(s) for s in (output / 'events.jsonl').read_text(encoding='utf-8').splitlines() if s.strip()]
     assert any(e['type'] == 'turn.completed' for e in events), 'No completed CLI turn'
@@ -342,7 +333,7 @@ def verify_dispatch(records, home, output, parent, names, roles, architect_mode=
     return results
 
 
-def guarded_role(root, output, name, allow_astra):
+def guarded_role(root, output, name, recovery):
     from architect_run import execute
     designing = name == 'architect'
     phase = 'design' if designing else 'review'
@@ -352,12 +343,12 @@ def guarded_role(root, output, name, allow_astra):
     authors = () if designing else ('human:regression-fixture-author',)
     brief = role_task(name, phase).split('\n', 1)[1]
     receipt = execute(root, 'role-regression', phase, files, brief, authors=authors,
-                      allow_astra=allow_astra, project_root=Path(__file__).resolve().parents[2], regression=True)
+                      project_root=Path(__file__).resolve().parents[2], regression=True, **recovery)
     put(output, f'{name}-receipt.json', json.dumps(receipt, ensure_ascii=False, indent=2))
     return receipt
 
 
-def run_case(case, names, output, skills, home, config, cli, roles, architect_mode='review', *, allow_astra=False):
+def run_case(case, names, output, skills, home, config, cli, roles, architect_mode='review', recovery=None):
     root = Path(tempfile.mkdtemp(prefix='workflow-role-regression-')).resolve()
     output.mkdir(parents=True)
     result = {'case': case, 'roles': names, 'status': 'failed'}
@@ -366,7 +357,7 @@ def run_case(case, names, output, skills, home, config, cli, roles, architect_mo
         before = snapshot(root)
         if case == 'guarded':
             name, = names
-            receipt = guarded_role(root, output, name, allow_astra)
+            receipt = guarded_role(root, output, name, recovery or {})
             records, settings = runtime(home, receipt['thread'], output)
             require_settings(settings, roles[name])
             assert receipt['role'] == name, 'Wrong guarded role'
@@ -392,7 +383,7 @@ def run_case(case, names, output, skills, home, config, cli, roles, architect_mo
 下列名称只是 task_name，不代表固定的模型角色。按任务职责从角色契约与 roles.json 选择对应角色，读取完整职责、模型和推理强度，再传递本次问题、文件范围、预期结果和完成条件。遵循适配中对插件默认值和授权的规则；严格使用所映射角色的配置强度，不另行调整。每个任务独立上下文，task_name 严格使用下列名称。真实子代理接口不支持字段或模型不可用时如实报告，不静默替换、不模拟调用。容量不足时按宿主能力分批。
 ''' + '\n'.join((architect_task_name(architect_mode) if name == 'architect' else name) + '：\n' + role_task(name, architect_mode) for name in names) + '''
 收齐所有角色实际结果后，只写 integration-report.json 汇总角色任务、调度工具与显式字段及能力缺口。外部驱动核对真实参数和子会话运行记录，不以模型自述为证。所有任务限本地夹具，保留其它文件。'''
-        thread, events = invoke(cli, config, root, output, prompt, spec['model'], spec['reasoning_effort'], 480 if case == 'integration' else 240)
+        thread, events = invoke(cli, config, root, output, prompt, spec['model'], spec['reasoning_effort'])
         result['threadId'] = thread
         records, settings = runtime(home, thread, output)
         require_settings(settings, spec)
@@ -428,18 +419,22 @@ def run_case(case, names, output, skills, home, config, cli, roles, architect_mo
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--case', action='append', choices=CASES, dest='cases')
+    parser.add_argument('--all-roles', action='store_true')
     parser.add_argument('--role', action='append', choices=tuple(TASKS), dest='roles')
     parser.add_argument('--architect-mode', choices=('design', 'review'),
                         help='Legacy selector. Use --role reviewer for independent review')
     parser.add_argument('--output', type=Path)
     parser.add_argument('--list-cases', action='store_true')
-    parser.add_argument('--allow-astra', action='store_true', help='Only with explicit approval for this architect run')
+    from architect_run import recovery_arguments
+    recovery_arguments(parser)
     args = parser.parse_args()
     if args.list_cases:
         print('\n'.join(CASES))
         return
     if not args.cases or not args.output:
         parser.error('Opt-in only: select --case and a new --output directory; no automatic developer-task hook')
+    if bool(args.roles) == args.all_roles:
+        parser.error('Select --role or --all-roles explicitly')
     skills = Path(__file__).resolve().parents[2]
     home = Path(os.environ.get('CODEX_HOME', Path.home() / '.codex')).resolve()
     roles = json.loads((skills / 'project-develop/agents/roles.json').read_text(encoding='utf-8'))['roles']
@@ -447,12 +442,17 @@ def main():
     if args.architect_mode == 'review' and selected:
         selected = ['reviewer' if name == 'architect' else name for name in selected]
     names = selected_roles(selected, roles)
+    recovery = {}
+    if args.recover_call is not None or args.diagnosis is not None:
+        if names not in (['architect'], ['reviewer']) or args.recover_call is None or not args.diagnosis:
+            parser.error('Recovery requires one guarded role, --recover-call and --diagnosis')
+        recovery = dict(recover_call=args.recover_call, diagnosis=args.diagnosis)
     config = tomllib.loads((home / 'config.toml').read_text(encoding='utf-8'))
     cli = (shutil.which('codex.cmd') or shutil.which('codex.exe')) if os.name == 'nt' else shutil.which('codex')
     assert cli, 'Codex CLI required'
     output = args.output.resolve()
     assert not output.exists(), 'Use a new evidence directory'
-    output.mkdir(parents=True)
+    cli_budget.begin_batch(output)
     protected = [home / 'config.toml', skills / 'project-workflow/SKILL.md',
                  skills / 'project-develop/references/skill-dispatch.md', skills / 'project-develop/agents/roles.json',
                  skills / 'project-develop/product-dev-rules/docs/agents/roles.md', Path(__file__).resolve()]
@@ -463,7 +463,7 @@ def main():
         if name in names:
             names.remove(name)
             results.append(run_case('guarded', [name], output / 'guarded' / name,
-                skills, home, config, cli, roles, allow_astra=args.allow_astra))
+                skills, home, config, cli, roles, recovery=recovery))
     if names and 'direct' in cases:
         with ThreadPoolExecutor(max_workers=min(2, len(names))) as pool:
             results.extend(pool.map(lambda name: run_case('direct', [name], output / 'direct' / name,

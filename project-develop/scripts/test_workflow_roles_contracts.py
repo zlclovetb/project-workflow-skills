@@ -185,7 +185,7 @@ class RoleContracts(unittest.TestCase):
             self.assertIn('design.common.notice_policy', (root / 'design/controller/notice_view.py').read_text())
             self.assertIn('>= 100', (root / 'service.py').read_text())
 
-    def test_pstack_alias_maps_to_configured_architect_and_rejects_astra(self):
+    def test_pstack_alias_requires_the_configured_architect_model(self):
         configured = {'model': 'gpt-6.1-sol', 'reasoning_effort': 'high'}
         def records(model, task=driver.ARCHITECT_TASK):
             args = {'task_name': task, 'model': model,
@@ -232,7 +232,7 @@ class RoleContracts(unittest.TestCase):
                 run.assert_not_called()
 
     def test_repeated_case_and_role_arguments_schedule_each_path_once(self):
-        configuration = json.dumps({'roles': {'explorer': {}, 'worker': {}}})
+        configuration = json.dumps({'roles': {'explorer': {}, 'worker': {'model': 'gpt-6.3-astra'}}})
         for choices in (['integration', 'integration'], ['direct', 'direct'],
                         ['integration', 'direct', 'integration', 'direct']):
             with self.subTest(cases=choices), tempfile.TemporaryDirectory(prefix='role-scheduling-') as folder:

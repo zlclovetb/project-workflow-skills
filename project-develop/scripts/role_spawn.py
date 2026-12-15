@@ -1,5 +1,6 @@
 """Render Codex spawn settings for a workflow role, or guard against implicit inheritance."""
 import argparse
+import hashlib
 from contextlib import closing
 import json
 import os
@@ -149,8 +150,8 @@ def denial(event):
         expected = configured_settings(role)
     except KeyError:
         return f'Unknown or incomplete workflow role: {role}'
-    if role in ('architect', 'reviewer') or BOUNDED_MODE.search(message) or 'astra' in args['model'].casefold():
-        return 'Design and independent review require architect_run.py. Native architect, reviewer and Astra dispatch are blocked.'
+    if role in ('architect', 'reviewer') or BOUNDED_MODE.search(message):
+        return 'Design and independent review require architect_run.py.'
     if any(args[k] != value for k, value in expected.items()):
         if handoff_role and len(lines) > 1 and lines[1].startswith('User override: '):
             quote = lines[1].removeprefix('User override: ').strip()
@@ -159,6 +160,34 @@ def denial(event):
         return (f"Use {expected['model']} / {expected['reasoning_effort']} for {role}. "
                 "For an explicit user override, quote the user's instruction on line two as User override: ...")
     return None
+
+
+def repeated_dispatch(event, directory):
+    """After role validation, atomically reserve each distinct handoff once per session."""
+    if (event.get('hook_event_name') != 'PreToolUse'
+            or not re.fullmatch(SPAWN_MATCHER, event.get('tool_name', ''))
+            or not event.get('session_id')):
+        return False
+    args = event['tool_input']
+    followup = event['tool_name'].endswith('followup_task')
+    target = args.get('target' if followup else 'task_name', '').removeprefix('/root/')
+    message = args['message'].replace('\r\n', '\n').strip()
+    # Never persist handoff text, credentials or user messages. Encrypted
+    # handoffs only support exact replay detection, not semantic comparison.
+    def digest(value):
+        return hashlib.sha256(json.dumps(value, ensure_ascii=False).encode()).hexdigest()
+
+    key = digest([event['session_id'], target, message])
+    invocation = digest(event['tool_use_id']) if event.get('tool_use_id') else None
+    with closing(sqlite3.connect(directory / 'workflow-dispatch.sqlite', timeout=2)) as conn, conn:
+        conn.execute('BEGIN IMMEDIATE')
+        conn.execute('CREATE TABLE IF NOT EXISTS handoffs(digest TEXT PRIMARY KEY, invocation TEXT)')
+        saved = conn.execute('SELECT invocation FROM handoffs WHERE digest=?', (key,)).fetchone()
+        if saved:
+            # Overlapping hooks can observe the very same tool invocation.
+            return not invocation or saved[0] != invocation
+        conn.execute('INSERT INTO handoffs VALUES (?, ?)', (key, invocation))
+    return False
 
 
 def registered_project(cwd, project_list):
@@ -202,6 +231,9 @@ def main():
                     print(json.dumps({'systemMessage': f'Could not read workflow role project scope: {error}'}))
                     return
             reason = denial(event)
+            if not reason and args.project_list and repeated_dispatch(event, args.project_list.resolve().parent):
+                reason = ('This handoff has already been requested. Check the original task and reuse its '
+                          'result. Supply a material change, new evidence or a diagnosed correction before retrying.')
         except (ValueError, TypeError, KeyError, OSError, AttributeError, StopIteration, sqlite3.Error):
             reason = 'Could not verify workflow role settings or their override. Check the configuration and spawn arguments.'
         if reason:

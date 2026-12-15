@@ -217,7 +217,7 @@ def run_investigation(cli, skills, root, output, config):
                   '注明源文件、操作名和事件编号（如有），说明决策及依据；'
                   '每个 stage 包含 name、depends_on（前序阶段名称数组）和 check（可观察的验证条件）。不适用的数组可为空。')
         commands, thread = cli_turn(cli, root, output, stage, prompt, config,
-                                    thread=thread, persistent=True, sandbox='read-only', timeout=480)
+                                    thread=thread, persistent=True, sandbox='read-only')
         after = snapshot(root)
         manifest['threads'].append(thread)
         manifest[stage] = {'before': before, 'after': after}

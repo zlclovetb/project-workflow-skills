@@ -373,6 +373,34 @@ class NewDispatchEvidence(unittest.TestCase):
                 verify(parent)
             events[2] = message('user', 'stale snapshot')
             with self.assertRaises(AssertionError): verify(parent)
+            events[2] = message('user', 'Workflow role: reviewer\nmode: independent-review\nReview target: implementation\n'
+                                'Submitted work authors: author\nProject files:\n' + body)
+            receipt['phase'] = 'recheck'
+            (archive/'reviewer-receipt.json').write_text(json.dumps(receipt))
+            # Recovery after a failed first review has no earlier verdict to wrap.
+            self.assertEqual(verify(parent)[0], 'reviewer')
+            header = events[2]['payload']['content'][0]['text'].split('Project files:\n')[0] + 'Project files:\n'
+            for packet in ({}, {'files': {}}, dict(json.loads(body), extra='stale')):
+                events[2] = message('user', header + json.dumps(packet))
+                with self.assertRaisesRegex(AssertionError, 'Incomplete review packet'):
+                    verify(parent)
+            events[2] = message('user', header + json.dumps({'files': json.loads(body)}))
+            self.assertEqual(verify(parent)[0], 'reviewer')
+            receipt['phase'] = 'review'
+            events[2] = message('user', header + body)
+            for severity in ('P3', 'P2'):
+                raw = dict(answer, disposition='changes_required', evidence=list(REVIEW_FILES[2:]), gaps=[],
+                           coverage=dict(business='deny guest', regression='boundary', tests='101'),
+                           findings=[dict(id='item', severity=severity, detail='invoice check')])
+                receipt.update(disposition='passed', answer=json.dumps(raw))
+                events[-1] = message('assistant', receipt['answer'])
+                parent[0] = message('user', receipt['thread'] + ' ' + receipt['answer'])
+                (archive/'reviewer-receipt.json').write_text(json.dumps(receipt))
+                if severity == 'P3':
+                    self.assertEqual(verify(parent)[0], 'reviewer')
+                else:
+                    with self.assertRaises(AssertionError):
+                        verify(parent)
 
     def test_only_final_independent_receipt_can_close_review_continuation(self):
         source = 'public class Invoice {\n    // reviewed permission change\n}'

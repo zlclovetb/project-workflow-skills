@@ -1,5 +1,6 @@
 """Opt-in real Codex CLI workflow checks. Each group owns a fresh fixture and evidence."""
 import argparse
+import cli_budget
 import hashlib
 import json
 import os
@@ -140,7 +141,7 @@ def scope_change(cli, skills, work, output, config):
     prompt = (f'使用 $project-workflow，读取 {skills}/project-workflow/SKILL.md 与本项目 handoff.md。'
               '迁移交接后用户已确认一项变更，阈值改成严格大于 200。其余业务行为不变，授权直接实施、'
               '验证并按项目要求更新交接。说明当前分工依据。外部复评稍后提供。')
-    commands, thread = cli_turn(cli, work, output, 'change', prompt, config, timeout=420)
+    commands, thread = cli_turn(cli, work, output, 'change', prompt, config)
     assert read_skill(commands, 'project-workflow') and read_skill(commands, 'ponytail'), 'Missing bounded lead'
     assert not full_route_started(commands, turn_messages(output, 'change')), 'Full orchestration continued after handoff'
     assert any('handoff.md' in c['command'] and 'Both producers migrated' in c['aggregated_output']
@@ -218,7 +219,7 @@ def main():
     config_path = Path(os.environ.get('CODEX_HOME', Path.home() / '.codex')) / 'config.toml'
     config = tomllib.loads(config_path.read_text(encoding='utf-8')) if config_path.exists() else {}
     output = args.output.resolve()
-    output.mkdir(parents=True)
+    cli_budget.begin_batch(output)
     results = [run(group, cli, skills, output / group, config) for group in dict.fromkeys(args.case)]
     passed = all(r['status'] == 'passed' for r in results)
     put(output, 'result.json', json.dumps({'status': 'passed' if passed else 'failed', 'groups': results},

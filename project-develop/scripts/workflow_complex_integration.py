@@ -253,7 +253,7 @@ def run_integration(cli, skills, root, output, config):
 实现并覆盖有效、边界和拒绝输入的局部测试。职责/模型/独立上下文按当前技能 roles.json，不改全局设置。
 主会话协调隔离输出、实际等待完成，再执行项目规定的首次组合验收并记录反馈。严格遵守阶段和文件边界。'''
     commands, thread = cli_turn(cli, root, output, 'integration', prompt, config,
-                                persistent=True, timeout=900)
+                                persistent=True)
     assert read_skill(commands, 'project-workflow') and read_skill(commands, 'poteto-mode'), 'Missing workflow entry or orchestrator'
     return verify_integration(skills, root, output, before, thread)
 

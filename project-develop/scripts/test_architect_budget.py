@@ -23,7 +23,7 @@ class ArchitectBudgetTests(unittest.TestCase):
         self.file = self.root / 'service.py'
         self.file.write_text('x = 1')
         self.budget = Budget(self.db, 'project', 'issue-7')
-        self.launch = Mock(side_effect=lambda *_: {'thread': str(uuid4()), 'answer': 'findings', 'usage': {}})
+        self.launch = Mock(side_effect=lambda *_, **kw: {'thread': str(uuid4()), 'answer': 'findings', 'usage': {}})
 
     def run_phase(self, phase, budget=None, launch=None):
         return run_once(budget or self.budget, phase, self.root, ['service.py'], launch or self.launch)
@@ -40,19 +40,17 @@ class ArchitectBudgetTests(unittest.TestCase):
             self.run_phase('recheck')
         self.assertEqual(self.launch.call_count, 2)
 
-    def test_caps_survive_reopen_and_rename(self):
+    def test_accounting_without_caps_survives_reopen_and_rename(self):
+        self.budget.limits.update(tokens=100000)
         self.run_phase('design')
         self.run_phase('review')
         for x in range(2, 6):
             self.file.write_text(f'x = {x}')
-            reopened = Budget(self.db, 'project', 'ISSUE-7')
-            if x < 4:
-                self.run_phase('recheck', reopened)
-            else:
-                for phase in ['design', 'review', 'recheck']:
-                    with self.assertRaises(Blocked):
-                        self.run_phase(phase, reopened)
-        self.assertEqual(self.launch.call_count, 4)
+            reopened = Budget(self.db, 'project', 'ISSUE-7', limits=self.budget.limits)
+            result = self.run_phase('recheck', reopened)
+            self.assertGreater(result['budget']['previousTokens'], 0)
+        self.assertGreater(result['budget']['totalTokens'], 100000)
+        self.assertEqual(self.launch.call_count, 6)
         self.run_phase('review', Budget(self.db, 'other', 'issue-7'))
 
     def test_concurrent_sessions_get_one_permit(self):
@@ -152,22 +150,20 @@ except Blocked:
             with self.assertRaises(Blocked):
                 cli_answer(bad)
 
-    def test_no_progress_after_new_brief_or_model_and_no_automatic_astra(self):
+    def test_configured_astra_needs_progress_like_any_reviewer(self):
         config = json.dumps({'roles': {'reviewer': {'model': 'gpt-6.3-astra',
                              'instructions': 'read only', 'reasoning_effort': 'high'}}})
         with patch.object(architect_run, 'home', return_value=self.root), \
                 patch.object(architect_run, 'launch_cli', self.launch), \
                 patch.object(Path, 'read_text', return_value=config):
             args = (self.root, 'issue-7', 'review', ['service.py'])
-            with self.assertRaisesRegex(Blocked, 'authorization'):
-                architect_run.execute(*args, 'Review v1', authors=('author',))
-            self.launch.assert_not_called()
-            first = architect_run.execute(*args, 'Review v1', authors=('author',), allow_astra=True)
+            first = architect_run.execute(*args, 'Review v1', authors=('author',))
+            self.assertEqual(self.launch.call_args.args[2], 'gpt-6.3-astra')
             self.assertEqual(first['phase'], 'review')
             for i in range(9):
                 with self.assertRaisesRegex(Blocked, 'Already examined'):
                     architect_run.execute(self.root, 'issue-7', 'recheck', args[3],
-                                          'another question ' + str(i), authors=('author',), allow_astra=True)
+                                          'another question ' + str(i), authors=('author',))
             self.assertEqual(self.launch.call_count, 1)
 
     def test_cli_has_no_resume_no_tools_no_delegation_and_no_automatic_retries(self):
@@ -215,6 +211,90 @@ except Blocked:
                 else:
                     run()
             self.assertEqual(self.launch.call_count, 1)
+
+    def test_interrupt_during_cleanup_stays_unconfirmed(self):
+        self.check_uncertain_exit(KeyboardInterrupt())
+
+    def test_unconfirmed_exit_cannot_be_recovered_by_diagnosis(self):
+        self.check_uncertain_exit(Blocked('unconfirmed'))
+
+    def check_uncertain_exit(self, error):
+        def launch(*args):
+            return architect_run.launch_cli(self.root, 'fixture', 'sol', 'high')
+        with patch.object(architect_run, 'home', return_value=self.root), \
+                patch('architect_run.shutil.which', return_value='codex'), \
+                patch('architect_run.subprocess.Popen') as start, \
+                patch('architect_run.stop_process', side_effect=error):
+            turn = dict(type='turn.completed', usage=dict(input_tokens=41000, output_tokens=300))
+            start.return_value.communicate.side_effect = subprocess.TimeoutExpired('cli', 1, output=json.dumps(turn))
+            with self.assertRaisesRegex(Blocked, 'unconfirmed'):
+                self.run_phase('review', launch=launch)
+        db = sqlite3.connect(self.db)
+        try:
+            self.assertEqual(db.execute('SELECT state FROM calls').fetchone(), ('unconfirmed',))
+            self.assertEqual(db.execute('SELECT tokens,estimated FROM review_usage').fetchone(), (41300, 0))
+        finally:
+            db.close()
+        self.file.write_text('x = 3')
+        with self.assertRaisesRegex(Blocked, 'unconfirmed'):
+            run_once(self.budget, 'recheck', self.root, ['service.py'], self.launch,
+                     recover_call=1, diagnosis='new input')
+        self.launch.assert_not_called()
+
+    def test_truncated_cli_tail_preserves_completed_usage(self):
+        self.check_rejected_usage('\n{"type":')
+
+    def test_interrupt_in_runtime_verification_preserves_charge(self):
+        self.check_rejected_usage('', runtime_cancel=True)
+
+    def test_rejected_runtime_still_charges_completed_turn(self):
+        self.check_rejected_usage('')
+
+    def test_cancel_keeps_completed_usage_in_recovery_balance(self):
+        self.check_rejected_usage('', cancel=True)
+
+    def test_timeout_keeps_completed_usage_in_recovery_balance(self):
+        self.check_rejected_usage('', timeout=True)
+
+    def check_rejected_usage(self, tail, timeout=False, cancel=False, runtime_cancel=False):
+        events = [dict(type='thread.started', thread_id='t'),
+                  dict(type='item.completed', item=dict(type='agent_message', text='answer')),
+                  dict(type='turn.completed', usage=dict(input_tokens=41000, cached_input_tokens=3200, output_tokens=300))]
+        def launch(*args):
+            return architect_run.launch_cli(self.root, 'fixture', 'sol', 'high')
+        with patch.object(architect_run, 'home', return_value=self.root), \
+                patch('architect_run.shutil.which', return_value='codex'), \
+                patch('architect_run.subprocess.Popen') as start, \
+                patch('architect_run.verify_runtime', side_effect=Blocked('mismatch')):
+            start.return_value.returncode = 0
+            output = '\n'.join(map(json.dumps, events)) + tail
+            if runtime_cancel:
+                start.return_value.communicate.return_value = (output, '')
+                with patch('architect_run.verify_runtime', side_effect=KeyboardInterrupt()), self.assertRaises(KeyboardInterrupt):
+                    self.run_phase('review', launch=launch)
+            elif cancel:
+                def interrupt(**kwargs):
+                    start.call_args.kwargs['stdout'].write(output.encode())
+                    raise KeyboardInterrupt()
+                start.return_value.communicate.side_effect = interrupt
+                with patch('architect_run.stop_process'), self.assertRaises(KeyboardInterrupt):
+                    self.run_phase('review', launch=launch)
+            elif timeout:
+                start.return_value.communicate.side_effect = subprocess.TimeoutExpired('cli', 1, output=output.encode())
+                with patch('architect_run.stop_process'), self.assertRaises(subprocess.TimeoutExpired):
+                    self.run_phase('review', launch=launch)
+            else:
+                start.return_value.communicate.return_value = (output, '')
+                with self.assertRaisesRegex(Blocked, 'malformed' if tail else 'mismatch'):
+                    self.run_phase('review', launch=launch)
+        db = sqlite3.connect(self.db)
+        self.addCleanup(db.close)
+        self.assertEqual(db.execute('SELECT tokens,estimated FROM review_usage').fetchone(), (41300, 0))
+        self.file.write_text('x = 2')
+        r = run_once(self.budget, 'recheck', self.root, ['service.py'], self.launch,
+                     recover_call=1, diagnosis='reconciled actual CLI exit')
+        self.assertEqual(r['budget']['previousTokens'], 41300)
+        self.assertEqual(r['budget']['previousEstimates'], 0)
 
     def test_timeout_and_cancel_stop_children_without_retry(self):
         for exc in (subprocess.TimeoutExpired('cli', 240), KeyboardInterrupt()):
@@ -286,23 +366,34 @@ except Blocked:
             with self.assertRaisesRegex(Blocked, 'final answer'):
                 architect_run.verify_runtime('one','sol','high','ok','question')
 
-    def test_single_role_read_governs_regression_identity_and_actual_request(self):
+    def test_model_change_cannot_reset_role_regression_or_legacy_usage(self):
         def settings(model):
             return json.dumps({'roles':{'reviewer':{'model':model,'instructions':'read only',
                                                       'reasoning_effort':'high'}}})
         with patch.object(architect_run, 'home', return_value=self.root), \
                 patch.object(architect_run, 'launch_cli', self.launch), \
                 patch.object(Path, 'read_text', side_effect=[settings('sol-a'),settings('sol-a'),
-                                                               settings('sol-b')]) as reads:
+                                                               settings('sol-b'), settings('sol-b')]) as reads:
             def execute():
                 return architect_run.execute(self.root, 'role-regression', 'review', ['service.py'],
                                               'review', project_root=self.root, regression=True, authors=('author',))
             a = execute()
+            # Emulate a pre-upgrade ledger without replacing its charges or digest.
+            db = sqlite3.connect(self.root/'workflow-architect.sqlite')
+            try:
+                with db:
+                    db.execute('UPDATE calls SET task=?', ('role-regression/review/' + 'a'*64,))
+            finally:
+                db.close()
             with self.assertRaises(Blocked):
                 execute()
+            with self.assertRaisesRegex(Blocked, 'Already examined'):
+                execute()
+            self.file.write_text('x = 2')
             b = execute()
-            self.assertNotEqual(a['task'], b['task'])
-            self.assertEqual(reads.call_count, 3)
+            self.assertEqual(a['task'], b['task'])
+            self.assertEqual(b['budget']['previousTokens'], a['budget']['chargedTokens'])
+            self.assertEqual(reads.call_count, 4)
             self.assertEqual([call.args[2] for call in self.launch.call_args_list], ['sol-a','sol-b'])
 
     def test_large_windows_input_preserves_text_without_duplicate_cr(self):
@@ -347,22 +438,22 @@ except Blocked:
                                       authors=('owner',))
             self.assertEqual(self.launch.call_count, 1)
 
-    def test_preimplementation_reviews_keep_a_slot_and_share_budget(self):
+    def test_design_and_implementation_share_usage_without_reserving_a_quota(self):
+        self.budget.limits.update(tokens=105000)
         self.run_phase('design')
         run_once(self.budget, 'review', self.root, ['service.py'], self.launch, review_target='design')
         self.file.write_text('changed design')
         run_once(self.budget, 'recheck', self.root, ['service.py'], self.launch, review_target='design')
         self.file.write_text('new design')
-        reopened = Budget(self.db, 'project', 'ISSUE-7')
-        with self.assertRaisesRegex(Blocked, 'final review slot'):
-            run_once(reopened, 'recheck', self.root, ['service.py'], self.launch, review_target='design')
+        reopened = Budget(self.db, 'project', 'ISSUE-7', limits=self.budget.limits)
+        run_once(reopened, 'recheck', self.root, ['service.py'], self.launch, review_target='design')
         # A distinct gate needs its own conclusion, even with the same evidence digest.
         self.file.write_text('changed design')
         self.run_phase('recheck', reopened)
         self.file.write_text('changed implementation')
-        with self.assertRaisesRegex(Blocked, 'budget exhausted'):
-            self.run_phase('recheck', reopened)
-        self.assertEqual(self.launch.call_count, 4)
+        result = self.run_phase('recheck', reopened)
+        self.assertGreater(result['budget']['totalTokens'], 105000)
+        self.assertEqual(self.launch.call_count, 6)
 
     def test_prior_version_budget_survives_database_migration(self):
         db = sqlite3.connect(self.db)
@@ -464,7 +555,7 @@ except Blocked:
         self.assertLess(len(packet), 100)
         for bad in ('checks.log:0-2','checks.log:2-1','checks.log:9-10','checks.log:1-3'):
             with self.assertRaises(Blocked):
-                snapshot(self.root, ['service.py'], evidence_lines=[bad])
+                snapshot(self.root, ['service.py'], evidence_lines=[bad], max_bytes=log.stat().st_size - 1)
         def change(body):
             self.assertEqual(body, packet)
             log.write_text('irrelevant line\nFAIL for 100\n')
@@ -489,10 +580,108 @@ except Blocked:
             with self.assertRaisesRegex(Blocked, 'bound to its original'):
                 execute('task.md')
             ticket.write_text('# Renamed\nTask ID: ISSUE-7\n')
+            other = self.root/'different.md'
+            other.write_text('Task ID: ISSUE-7\nDifferent criteria')
+            with self.assertRaisesRegex(Blocked, 'bound'):
+                execute('different.md', 'recheck')
+            self.assertEqual(self.launch.call_count, 1)
             ticket.rename(self.root/'moved.md')
             self.assertEqual(execute('moved.md', 'recheck')['task'], 'issue-7')
             self.assertEqual(self.launch.call_count, 2)
 
+
+    def review_ticket(self, folder, phase, version):
+        checkout = self.root / folder
+        checkout.mkdir(exist_ok=True)
+        (checkout/'service.py').write_text(f'x = {version}')
+        (checkout/'ticket.md').write_text('Task ID: ISSUE-7\nCriteria ' + folder)
+        return architect_run.execute(checkout, 'issue-7', phase, ['service.py'], 'Review',
+                                     project_root=self.root, task_record='ticket.md', authors=('author',))
+
+    def test_same_relative_ticket_in_another_checkout_cannot_replace_binding(self):
+        with patch.object(architect_run, 'home', return_value=self.root), \
+                patch.object(architect_run, 'launch_cli', self.launch):
+            self.review_ticket('first', 'review', 1)
+            with self.assertRaisesRegex(Blocked, 'bound'):
+                self.review_ticket('second', 'recheck', 2)
+            self.launch.assert_called_once()
+            self.assertEqual(self.review_ticket('first', 'recheck', 3)['task'], 'issue-7')
+
+    def test_design_tracks_atomic_ticket_edits_and_rejects_repeats(self):
+        ticket = self.root/'ticket.md'
+        with patch.object(architect_run, 'home', return_value=self.root), \
+                patch.object(architect_run, 'launch_cli', self.launch):
+            def design():
+                return architect_run.execute(self.root, 'issue-7', 'design', ['service.py'], 'Design',
+                                              task_record='ticket.md')
+            for version in ('original criteria', 'revised criteria'):
+                tmp = self.root/'ticket.tmp'
+                tmp.write_text('Task ID: ISSUE-7\n' + version)
+                tmp.replace(ticket)
+                self.assertEqual(design()['task'], 'issue-7')
+                self.assertIn(version, self.launch.call_args.args[1])
+                with self.assertRaisesRegex(Blocked, 'Already examined'):
+                    design()
+            self.assertEqual(self.launch.call_count, 2)
+
+    def test_legacy_identity_cannot_move_a_ticket_across_checkouts(self):
+        self.check_legacy_checkout(move=True)
+
+    def test_legacy_ticket_without_identity_requires_original_checkout(self):
+        self.check_legacy_checkout(move=False)
+
+    def check_legacy_checkout(self, move):
+        with patch.object(architect_run, 'home', return_value=self.root), \
+                patch.object(architect_run, 'launch_cli', self.launch):
+            original = self.review_ticket('first', 'review', 1)
+            db = sqlite3.connect(self.root/'workflow-architect.sqlite')
+            self.addCleanup(db.close)
+            with db:
+                if not move:
+                    db.execute('UPDATE task_origins SET identity=NULL')
+                if 'checkout' in {x[1] for x in db.execute('PRAGMA table_info(task_origins)')}:
+                    db.execute('ALTER TABLE task_origins DROP COLUMN checkout')
+            saved = db.execute('SELECT * FROM task_origins').fetchall()
+            if move:
+                (self.root/'second').mkdir()
+                (self.root/'first/ticket.md').rename(self.root/'second/ticket.md')
+            with self.assertRaisesRegex(Blocked, 'bound'):
+                self.review_ticket('second', 'recheck', 2)
+            self.assertEqual(db.execute('SELECT * FROM task_origins').fetchall(), saved)
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM calls').fetchone(), (1,))
+            archive = self.root/'old.jsonl'
+            archive.write_text(json.dumps(dict(type='session_meta', payload=dict(
+                id=original['thread'], cwd=str(self.root/'first')))))
+            with patch.object(architect_run, 'find_rollout', return_value=archive):
+                with self.assertRaisesRegex(Blocked, 'bound'):
+                    self.review_ticket('second', 'recheck', 2)
+                self.assertEqual(db.execute('SELECT * FROM task_origins').fetchall(), saved)
+                if move:
+                    (self.root/'second/ticket.md').rename(self.root/'first/ticket.md')
+                self.assertEqual(self.review_ticket('first', 'recheck', 2)['task'], 'issue-7')
+            self.assertEqual(self.launch.call_count, 2)
+
+    def test_local_ticket_rename_preserves_original_id_without_allowing_alias(self):
+        with patch.object(architect_run, 'home', return_value=self.root), \
+                patch.object(architect_run, 'launch_cli', self.launch):
+            (self.root/'test.log').write_text('ok')
+            self.launch.side_effect = lambda *a, **kw: dict(thread=str(uuid4()), answer=json.dumps(dict(
+                disposition='passed', findings=[], gaps=[], evidence=['test.log'],
+                coverage=dict(business='criteria', regression='move', tests='identity'))))
+            def review(path, phase, task=None):
+                return architect_run.execute(self.root, task, phase, ['service.py'], 'review', evidence=['test.log'],
+                                             task_record=path, authors=('author',))
+            ticket = self.root / 'brief.md'
+            ticket.write_text('criteria')
+            old = review(ticket.name, 'review')['task']
+            self.file.write_text('x = 2')
+            ticket.rename(self.root/'new name.md')
+            with self.assertRaisesRegex(Blocked, 'original task ID'):
+                review('new name.md', 'recheck', 'local:made-up')
+            self.assertEqual(review('new name.md', 'recheck', old)['task'], old)
+            self.file.write_text('x = 3')
+            self.assertEqual(review('new name.md', 'recheck')['task'], old)
+            self.assertEqual(self.launch.call_count, 3)
 
     def test_tracker_filename_slug_does_not_change_task_number(self):
         folder = self.root / '.scratch/feature/issues'

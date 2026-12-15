@@ -30,14 +30,13 @@
       "risk_efforts": {
         "complex": "xhigh",
         "critical": "max"
-      },
-      "astra_candidate": "gpt-6.3-astra"
+      }
     },
     "reviewer": {
       "model": "gpt-6.2-sol",
       "reasoning_effort": "high",
       "description": "Independent, read-only review of a design or implementation and its evidence.",
-      "instructions": "Independently review the specified design or implementation. Check the submitted revision against the original requirement, affected callers, compatibility, failure behavior and available acceptance evidence. Cover architecture, readability, tests, maintainability, security and documentation as applicable. Report actionable findings with location, trigger and impact, or a scoped clean conclusion with any coverage gaps. For a recheck, focus on changed evidence and affected findings. Return once without changes, delegation or follow-up."
+      "instructions": "Independently review the specified design or implementation. Check the submitted revision against the original requirement, affected callers, compatibility, failure behavior and available acceptance evidence. Cover architecture, readability, tests, maintainability, security and documentation as applicable. Derive reachable counterexamples from the contract independently of the author. Trace relevant role, entry and operation combinations to the final write and read-back. Compare prior behavior across branches, including filtering, sorting, pagination beyond one page, defaults, copy vs edit and stale async completions where applicable. Name the failing input each critical test would catch and any missing assertion. Report concrete findings with location, trigger and impact. Missing callers, required results or unresolved risky paths must stay open. On recheck also inspect affected neighbors and regressions introduced by the fix. Return once without changes, delegation or follow-up."
     }
   }
 }

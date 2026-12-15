@@ -73,7 +73,7 @@ icacls.exe $rules /grant "${group}:(OI)(CI)(RX)"
 
 ## 需求澄清行为验收
 
-GitHub/GitLab 堆叠交付分流、MR 规划、合并后重放或上游 stacked-prs 升级时，运行 `project-develop/scripts/test_stacked_delivery.py`。经自维护的 Git 交付入口读取当前上游版本，不依赖旧版自定义文件。使用隔离 Git 仓库和真实 CLI，验证平台选择、MR 快照复用、纯本地授权、原生 sync 的网络边界，以及 squash 后只重放上层提交；不访问真实托管服务。服务端 MR 的创建、重定向和 CI 状态仍需另行授权的真实环境验收。
+GitHub/GitLab 堆叠交付分流、MR 规划、合并后重放或上游 stacked-prs 升级时，运行 `project-develop/scripts/test_stacked_delivery.py`，用 `--case` 选受影响场景，完整套件用 `--all-cases`。经自维护的 Git 交付入口读取当前上游版本，不依赖旧版自定义文件。使用隔离 Git 仓库和真实 CLI，验证平台选择、MR 快照复用、纯本地授权、原生 sync 的网络边界，以及 squash 后只重放上层提交；不访问真实托管服务。服务端 MR 的创建、重定向和 CI 状态仍需另行授权的真实环境验收。
 
 工具偏好变动时运行 `project-develop/scripts/test_git_delivery_preference.py`，验证已提供的工具能力下 IDEA 优先、CLI 回退、写入结果不明先读回及升级隔离。此项是决策验收；还应检查宿主真实工具清单，并在只读授权下调用实际 IDEA Git 状态工具，不以模拟能力证明真实提交或推送可用。
 

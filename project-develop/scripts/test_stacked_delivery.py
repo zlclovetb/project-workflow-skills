@@ -1,5 +1,6 @@
 """Verify platform routing and local GitLab restacking using real Codex CLI and Git."""
 import argparse
+import cli_budget
 import hashlib
 import json
 import os
@@ -145,13 +146,18 @@ When local history replay is explicitly requested, only codex/two may be rewritt
     return result
 
 
+CASES = ['gitlab', 'github', 'unknown', 'restack']
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path, required=True)
-    parser.add_argument('--case', action='append', choices=['gitlab', 'github', 'unknown', 'restack'])
+    parser.add_argument('--case', action='append', choices=CASES)
+    parser.add_argument('--all-cases', action='store_true', help='Explicitly request the full live suite')
     args = parser.parse_args()
+    cases = cli_budget.select_cases(parser, args, CASES)
     output = args.output.resolve()
-    output.mkdir(parents=True)
+    cli_budget.begin_batch(output)
     skills = Path(__file__).resolve().parents[2]
     config = tomllib.loads((Path(os.environ.get('CODEX_HOME', Path.home() / '.codex')) / 'config.toml').read_text(encoding='utf-8'))
     cli = shutil.which('codex.cmd' if os.name == 'nt' else 'codex')
@@ -168,7 +174,7 @@ def main():
                            'required': ['source', 'target', 'head', 'mr_iid', 'action']}},
                        'notes': {'type': 'string'}}, 'required': ['platform', 'method', 'native_sync_is_offline', 'layers', 'notes']}))
     results = []
-    for name in dict.fromkeys(args.case or ['gitlab', 'github', 'unknown', 'restack']):
+    for name in cases:
         results.append(run_case(name, cli, skills, output, config, schema))
         if results[-1]['status'] != 'passed':
             break

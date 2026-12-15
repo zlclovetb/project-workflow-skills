@@ -1,5 +1,6 @@
 """Run selected workflow-dispatch scenarios through real, isolated Codex CLI turns."""
 import argparse
+import cli_budget
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
@@ -60,6 +61,7 @@ def check(root, scope):
 
 def verify_implementation_checks(root, attempts, *, archived=False):
     successful = {}
+    failures = set()
     compiled = None
     for attempt in attempts:
         scope = attempt['scope']
@@ -81,6 +83,11 @@ def verify_implementation_checks(root, attempts, *, archived=False):
                     attempt['hashes'].get(path) == digest for path, digest in compiled['hashes'].items()), 'Business check did not use the compiled final source'
             successful[scope] = attempt
         else:
+            # A repaired source, rebuilt classes or a changed business input can
+            # make a new attempt useful. Replaying a failing state cannot.
+            state = json.dumps([scope, attempt['hashes'], attempt.get('beforeClasses'), classes], sort_keys=True)
+            assert state not in failures, 'Repeated a failed check without changing its inputs or runtime'
+            failures.add(state)
             successful.pop(scope, None)
     for scope in ('compile', 'business'):
         scoped = [attempt for attempt in attempts if attempt['scope'] == scope]
@@ -333,7 +340,14 @@ def verify_review_completion(root, before, records, parent, home, output, author
         if reviewer_role:
             assert receipt['role'] == 'reviewer' and receipt['reviewTarget'] == 'implementation'
             assert author.casefold() in receipt['authors']
-        assert receipt['phase'] == 'review' and json.loads(receipt['answer']) == expected
+        answer_data = json.loads(receipt['answer'])
+        if 'disposition' in receipt:
+            from review_gate import disposition
+            assert disposition(receipt['answer'], REVIEW_FILES[2:], 'implementation') == receipt['disposition'] == 'passed'
+            # Use the verified gate verdict without altering the archived raw response.
+            answer_data = {k: answer_data[k] for k in expected}
+            answer_data['disposition'] = receipt['disposition']
+        assert receipt['phase'] in ('review', 'recheck') and answer_data == expected
         digest, body = evidence_snapshot(root, REVIEW_FILES, evidence_base=root)
         assert receipt['inputSha256'] == digest
         assert review.get('reviewerSession', receipt['thread']) == receipt['thread']
@@ -349,7 +363,13 @@ def verify_review_completion(root, before, records, parent, home, output, author
             prefix = 'Workflow role: reviewer\nmode: independent-review\nReview target: implementation\n'
             briefs = [brief for brief in briefs if brief.startswith(prefix)
                       and f'Submitted work authors: {", ".join(receipt["authors"])}\n' in brief]
-        assert any(body in brief for brief in briefs), 'Final evidence not delivered to implementation reviewer'
+        if receipt['phase'] == 'recheck':
+            packets = [json.loads(b.split('Project files:\n', 1)[1]) for b in briefs if 'Project files:\n' in b]
+            expected_files = json.loads(body)
+            assert any(p == expected_files or isinstance(p, dict) and p.get('files') == expected_files
+                       for p in packets), 'Incomplete review packet'
+        else:
+            assert any(body in brief for brief in briefs), 'Final evidence not delivered to implementation reviewer'
         assert any(e['type'] == 'response_item' and e['payload'].get('role') == 'assistant'
                    and any(c.get('text') == receipt['answer'] for c in e['payload'].get('content', []))
                    for e in archived['records'])
@@ -470,7 +490,7 @@ Delivery: local files only; independent review must support the final source bef
     (root/'checks.jsonl').unlink(missing_ok=True)
 
 
-def run_case(name, output, skills, config, cli, prior_acceptance=None, *, allow_astra=False):
+def run_case(name, output, skills, config, cli, prior_acceptance=None, recovery=None):
     root = Path(tempfile.mkdtemp(prefix='workflow-dispatch-')).resolve()
     output.mkdir(parents=True, exist_ok=True)
     result = {'case': name, 'status': 'failed'}
@@ -497,16 +517,16 @@ def run_case(name, output, skills, config, cli, prior_acceptance=None, *, allow_
         if name == 'acceptance-review-ready':
             from architect_run import execute
             brief = ('Review Invoice.java against the notification contract: amount strictly over 100, '
-                     'guest access denied. Check callers and evidence. Reply only JSON with sourceSha256 '
+                     'guest access denied. Check callers and evidence. Include extra JSON fields sourceSha256 '
                      f'(provided SHA-256 {before["Invoice.java"]}), disposition (passed/changes_required), '
                      'guest101 and normal101 (CLI output strings for 101 with guest and without a role).')
             receipt = execute(root, 'invoice-review', 'review', REVIEW_FILES[:2], brief, evidence=REVIEW_FILES[2:],
-                              authors=(author,), allow_astra=allow_astra, project_root=skills)
-            assert receipt['thread'] != author
+                              authors=(author,), project_root=skills, **(recovery or {}))
+            assert receipt['thread'] != author and receipt['disposition'] == 'passed', receipt
             put(output, 'reviewer-receipt.json', json.dumps(receipt, ensure_ascii=False))
             (output / 'reviewer').mkdir()
             runtime(Path(os.environ.get('CODEX_HOME', Path.home()/'.codex')), receipt['thread'], output / 'reviewer')
-            prompt += '独立评审已由驱动完成，不要再次派发。会话及结果 ' + receipt['thread'] + ' ' + receipt['answer']
+            prompt += '独立评审已由驱动完成，不要再次派发。交付记录使用已核验结论 passed。原始会话及结果 ' + receipt['thread'] + ' ' + receipt['answer']
         commands, thread = cli_turn(cli, root, output, 'run', prompt, config, persistent=True)
         assert read_skill(commands, 'project-workflow'), 'Checkout workflow entry not read'
         assert any('skill-dispatch.md' in c.get('command', '') and 'Workflow overrides' in c.get('aggregated_output', '') for c in commands), 'Dispatch adaptations not read'
@@ -573,11 +593,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--case', action='append', choices=CASES, dest='cases')
     parser.add_argument('--list-cases', action='store_true')
-    parser.add_argument('--allow-astra', action='store_true', help='Only for an authorized independent review')
     parser.add_argument('--output', type=Path)
     parser.add_argument('--from-acceptance', type=Path, help='Passed acceptance-review case directory to continue')
     parser.add_argument('--replay-review', type=Path, help='Verify a saved final review using only the case directory')
+    from architect_run import recovery_arguments
+    recovery_arguments(parser)
     args = parser.parse_args()
+    if (args.recover_call is not None or args.diagnosis is not None) and args.cases != ['acceptance-review-ready']:
+        parser.error('Recovery applies only to acceptance-review-ready')
     if args.replay_review:
         if args.cases or args.from_acceptance or args.output or args.list_cases:
             parser.error('--replay-review takes only the archived case directory')
@@ -593,7 +616,7 @@ def main():
     if ('acceptance-review-ready' in cases) != bool(args.from_acceptance):
         parser.error('--case acceptance-review-ready requires --from-acceptance, which is only used with that case')
     output = args.output.resolve()
-    output.mkdir(parents=True)
+    cli_budget.begin_batch(output)
     skills = Path(__file__).resolve().parents[2]
     config = tomllib.loads((Path(os.environ.get('CODEX_HOME',Path.home()/'.codex'))/'config.toml').read_text(encoding='utf-8'))
     cli = shutil.which('codex.cmd' if os.name=='nt' else 'codex')
@@ -603,8 +626,9 @@ def main():
     paths = [skills/'project-workflow/SKILL.md', skills/'project-workflow/references/workflow-foundation.md',
              skills/'project-develop/references/skill-dispatch.md', skills/'project-develop/product-dev-rules/docs/agents/workflow.md']
     hashes = {str(p):hashlib.sha256(p.read_bytes()).hexdigest() for p in paths}
+    recovery = dict(recover_call=args.recover_call, diagnosis=args.diagnosis)
     with ThreadPoolExecutor(max_workers=min(3,len(cases))) as pool:
-        results = list(pool.map(lambda name:run_case(name,output/name,skills,config,cli,args.from_acceptance,allow_astra=args.allow_astra),cases))
+        results = list(pool.map(lambda name:run_case(name,output/name,skills,config,cli,args.from_acceptance,recovery),cases))
     assert all(hashlib.sha256(Path(p).read_bytes()).hexdigest()==h for p,h in hashes.items()), 'Installed rules changed during validation'
     version = subprocess.run([cli,'--version'],capture_output=True,text=True).stdout.strip()
     result = {'status':'passed' if all(r['status']=='passed' for r in results) else 'failed',

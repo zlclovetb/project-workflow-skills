@@ -1,5 +1,6 @@
 """Opt-in CLI probes for selecting and extending reusable feature tests, not application acceptance."""
 import argparse
+import cli_budget
 import hashlib
 import json
 import os
@@ -129,18 +130,8 @@ Playwright is already installed with NODE_PATH set. No dependency installation. 
                  '--json', '--skip-git-repo-check', '-m', args.model, '--output-last-message', str(output / 'last.txt'), '-']
         command = ([os.environ.get('COMSPEC', 'cmd.exe'), '/d', '/c', cli, *cli_args]
                    if os.name == 'nt' and cli.lower().endswith(('.cmd', '.bat')) else [cli, *cli_args])
-        with (output / 'events.jsonl').open('w', encoding='utf-8') as stdout, (output / 'stderr.txt').open('w', encoding='utf-8') as stderr:
-            process = subprocess.Popen(command, cwd=root, env=env, stdin=subprocess.PIPE, stdout=stdout, stderr=stderr,
-                                       text=True, encoding='utf-8')
-            try:
-                process.communicate(prompt, timeout=180)
-            except subprocess.TimeoutExpired:
-                if os.name == 'nt':
-                    subprocess.run(['taskkill.exe', '/PID', str(process.pid), '/T', '/F'], capture_output=True)
-                else:
-                    process.kill()
-                process.wait(timeout=15)
-                raise
+        process = cli_budget.run_cli(command, root, env, prompt,
+                                     output / 'events.jsonl', output / 'stderr.txt', args.model)
         assert process.returncode == 0, f'CLI exited {process.returncode}'
         # Save observable state before validating, so a checker failure cannot erase the evidence.
         (output / 'before.json').write_text(json.dumps(before, indent=2), encoding='utf-8')
@@ -243,8 +234,8 @@ if __name__ == '__main__':
     args.output = args.output.resolve()
     assert (args.runtime / 'playwright/cli.js').is_file(), 'Missing Playwright runtime; install it explicitly outside this test'
     assert not args.output.exists(), 'Use a new output directory; existing evidence must not be overwritten'
-    assert len(args.case) == len(set(args.case)), 'Duplicate cases would repeat model calls'
-    args.output.mkdir(parents=True)
+    args.case = list(dict.fromkeys(args.case))
+    cli_budget.begin_batch(args.output)
     results = []
     for case in args.case:
         result = run_case(case, args)

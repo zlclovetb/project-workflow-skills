@@ -1,5 +1,6 @@
 """Run a real CLI Shape/Build/Review/Ship loop against a disposable three-layer app."""
 import argparse
+import cli_budget
 import ast
 import hashlib
 import json
@@ -147,8 +148,8 @@ def fixture_git_acl(root, descriptor=None):
     return check.stdout.strip() if descriptor is None else None
 
 
-def git(root, *args):
-    return subprocess.run(['git', '-C', str(root), *args], check=True, capture_output=True, text=True).stdout.strip()
+def git(root, *args, env=None):
+    return subprocess.run(['git', '-C', str(root), *args], check=True, capture_output=True, text=True, env=env).stdout.strip()
 
 
 def validate_current_evidence(text, ids):
@@ -258,12 +259,16 @@ def acceptance(root, output, label, filtered=False, threshold='100'):
         put(output, f'{label}.acceptance.json', json.dumps(trace, ensure_ascii=False, indent=2))
 
 
-def archive_fixture(root, output):
+CHECKPOINT_FOLDERS = ('.scratch/invoice-alert', '.audit', 'issues', 'tests', 'src')
+
+
+def archive_fixture(root, output, directory='artifacts'):
     """Preserve exact source bytes for comparison with the recorded review hashes."""
-    for folder in ('.scratch/invoice-alert', '.audit', 'issues', 'tests', 'src'):
+    target_root = output / directory
+    for folder in CHECKPOINT_FOLDERS:
         source = root / folder
         if source.exists():
-            shutil.copytree(source, output / 'artifacts' / folder, dirs_exist_ok=True, ignore=shutil.ignore_patterns('__pycache__'))
+            shutil.copytree(source, target_root / folder, dirs_exist_ok=True, ignore=shutil.ignore_patterns('__pycache__'))
     # Driver-owned reviews bind temporary inputs by hash. Keep these inputs, not unrelated scratch data.
     files = {'cli.py', '.gitignore', 'AGENTS.md', 'README.md', 'todo.md', 'docs/request.md'}
     for receipt in (root / '.scratch/invoice-alert/evidence').glob('*.json'):
@@ -278,7 +283,7 @@ def archive_fixture(root, output):
                     files.add(name)
     for name in files:
         if (root / name).is_file():
-            target = output / 'artifacts' / name
+            target = target_root / name
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(root / name, target)
 
@@ -286,12 +291,13 @@ def archive_fixture(root, output):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', required=True, type=Path)
+    parser.add_argument('--diagnosis', help='Verified cause of a completed failed CLI turn before resuming')
     resume = parser.add_mutually_exclusive_group()
     resume.add_argument('--resume-after-first', type=Path, help='Recheck a saved first-slice artifact and resume review/fix without repeating unaffected shaping')
     resume.add_argument('--resume-after-plan', type=Path, help='Recheck an unchanged planning checkpoint and continue implementation')
     args = parser.parse_args()
     output = args.output.resolve()
-    output.mkdir(parents=True)
+    cli_budget.begin_batch(output, args.resume_after_first or args.resume_after_plan, args.diagnosis)
     skills = Path(__file__).resolve().parents[2]
     config_path = Path(os.environ.get('CODEX_HOME', Path.home() / '.codex')) / 'config.toml'
     config = tomllib.loads(config_path.read_text(encoding='utf-8'))
@@ -385,7 +391,10 @@ class Existing(unittest.TestCase):
         git(root, 'config', 'user.name', 'Workflow Fixture')
         git(root, 'config', 'user.email', 'workflow-fixture@example.invalid')
         git(root, 'add', '.')
-        git(root, 'commit', '-qm', 'test: initialize isolated fixture')
+        # The review prompt names this commit, so retries must reproduce its hash.
+        fixture_date = '2000-01-01T00:00:00Z'
+        git(root, 'commit', '-qm', 'test: initialize isolated fixture',
+            env=dict(os.environ, GIT_AUTHOR_DATE=fixture_date, GIT_COMMITTER_DATE=fixture_date))
         baseline = git(root, 'rev-parse', 'HEAD')
         initial_git_acl = fixture_git_acl(root)
         put(root, 'other-user-notes.md', 'Original unrelated note.\nUser unfinished edit: keep outside commits.\n')
@@ -395,7 +404,7 @@ class Existing(unittest.TestCase):
 
         def turn(label, prompt, thread=None, persistent=True, **kwargs):
             commands, identity = cli_turn(cli, root, output, label, prompt, config, thread=thread,
-                                          persistent=persistent, timeout=480, **kwargs)
+                                          persistent=persistent, **kwargs)
             result['phases'].append({'phase': label, 'thread': identity, 'commands': len(commands)})
             for name in ('project-workflow', 'ponytail'):
                 skill_loaded(skill_history, identity, commands, name)
@@ -407,6 +416,7 @@ class Existing(unittest.TestCase):
             print(label + ': CLI completed', flush=True)
             return commands, identity
 
+        saved_review = None
         if args.resume_after_first or args.resume_after_plan:
             saved = (args.resume_after_first or args.resume_after_plan).resolve()
             previous = json.loads((saved / 'result.json').read_text(encoding='utf-8'))
@@ -423,14 +433,34 @@ class Existing(unittest.TestCase):
                 assert previous['skillHashes'][contract] == result['skillHashes'][contract], 'Planning record contract changed'
                 assert (saved / 'original-request.txt').read_text(encoding='utf-8') == (root / 'docs/request.md').read_text(encoding='utf-8'), 'Planning request changed'
             artifacts = saved / 'artifacts'
-            assert not any(p.is_symlink() or (getattr(p.lstat(), 'st_file_attributes', 0) & 0x400) for p in artifacts.rglob('*')), 'Unexpected checkpoint link'
-            if 'archiveHashes' in previous:
-                assert snapshot(artifacts) == previous['archiveHashes'], 'Checkpoint artifacts changed after archival'
+            archive_hashes = previous.get('archiveHashes')
+            if args.resume_after_first and 'firstSliceHashes' in previous:
+                last = previous_phases[-1]
+                if last['phase'] in (required_phase, '04-review-fail'):
+                    artifacts = saved / 'first-slice'
+                    archive_hashes = previous['firstSliceHashes']
+                    assert isinstance(archive_hashes, dict) and archive_hashes, 'Missing first-slice hashes'
+                if last['phase'] == '04-review-fail':
+                    receipt = '.scratch/invoice-alert/evidence/04-review-fail.json'
+                    archive = saved / 'artifacts'
+                    assert not any(p.is_symlink() or (getattr(p.lstat(), 'st_file_attributes', 0) & 0x400)
+                                   for p in (archive, *archive.rglob('*'))), 'Unexpected checkpoint link'
+                    data = (archive / receipt).read_bytes()
+                    assert hashlib.sha256(data).hexdigest() == previous['archiveHashes'][receipt], 'Review record changed'
+                    saved_review = json.loads(data)
+                    assert saved_review['status'] == 'completed' and saved_review['reviewerSession'] == last['thread']
+                    assert last['thread'] != checkpoint['thread'], 'Prior review is not independent'
+            assert artifacts.is_dir(), 'Checkpoint artifacts missing'
+            assert not any(p.is_symlink() or (getattr(p.lstat(), 'st_file_attributes', 0) & 0x400)
+                           for p in (artifacts, *artifacts.rglob('*'))), 'Unexpected checkpoint link'
+            if archive_hashes is not None:
+                assert snapshot(artifacts) == archive_hashes, 'Checkpoint artifacts changed after archival'
             if (artifacts / '.runtime').is_dir():
                 shutil.copytree(artifacts / '.runtime', root / '.runtime', dirs_exist_ok=True)
-            for folder in ('src', 'tests', '.scratch/invoice-alert'):
-                shutil.copytree(artifacts / folder, root / folder, dirs_exist_ok=True)
-            for name in ('cli.py', 'README.md', '.gitignore'):
+            for folder in CHECKPOINT_FOLDERS:
+                if folder in ('src', 'tests', '.scratch/invoice-alert') or (artifacts / folder).is_dir():
+                    shutil.copytree(artifacts / folder, root / folder, dirs_exist_ok=True)
+            for name in ('cli.py', 'README.md', '.gitignore', 'todo.md'):
                 if name == 'cli.py' or (artifacts / name).is_file():
                     shutil.copyfile(artifacts / name, root / name)
             result['resumedFrom'] = str(saved / 'result.json')
@@ -440,7 +470,7 @@ class Existing(unittest.TestCase):
             if args.resume_after_first:
                 restored = contracts(root, require_results=True)
                 assert restored['01']['status'] in ('in-progress', 'done') and restored['02']['status'] in ('open', 'blocked'), 'Checkpoint ticket states do not match the first-slice stage'
-            thread = None
+            thread = checkpoint['thread'] if args.resume_after_first else None
         else:
             commands, thread = turn('01-shape', f'使用 $project-workflow，先读取 {skills / "project-workflow/SKILL.md"}。请为发票登记增加大额通知结果和仅看需通知记录的查询，按完整流程推进。')
             assert_threshold_question((output / '01-shape.last.txt').read_text(encoding='utf-8'))
@@ -467,6 +497,8 @@ The confirmed scope permits choosing the small-ticket breakdown without another 
         tickets = contracts(root, require_results=True)
         assert (args.resume_after_first or tickets['01']['status'] != 'done') and tickets['02']['status'] in ('open', 'blocked') and tickets['02']['blocked'] == {'01'}, 'Premature closure or dependency advance'
 
+        archive_fixture(root, output, 'first-slice')
+        result['firstSliceHashes'] = snapshot(output / 'first-slice')
         app = root / 'cli.py'
         source = app.read_text(encoding='utf-8')
         tree = ast.parse(source)
@@ -518,7 +550,17 @@ def render(payload):
             put(root, f'.scratch/invoice-alert/evidence/{label}.json', json.dumps(report, ensure_ascii=False, indent=2))
             return report
 
-        report = review('04-review-fail', '当前只交付第一工单；第二工单尚未实施，不作为遗漏报告。')
+        if saved_review is not None:
+            report = saved_review
+            review_coverage(root, report)
+            current = snapshot(root)
+            observed = {p for check in report['coverage'] for p in check['files']}
+            observed.update(p for p in current if p.startswith(('src/', 'tests/', '.scratch/invoice-alert/')))
+            for path in observed | {'cli.py'}:
+                assert current[path] == report['revision'][path], 'Restored review input changed: ' + path
+            put(root, receipt, json.dumps(report, ensure_ascii=False, indent=2))
+        else:
+            report = review('04-review-fail', '当前只交付第一工单；第二工单尚未实施，不作为遗漏报告。')
         assert report['disposition'] == 'changes_required' and report['findings'], 'Independent review missed real boundary failure'
         commands, thread = turn('05-fix', f'使用 $project-workflow，先读取 {skills / "project-workflow/SKILL.md"}。沿用已授权的完整流程、现有规格和工单，本轮任务是修复独立评审确认的缺陷。外部评审结果见 .scratch/invoice-alert/evidence/04-review-fail.json。请自行核实发现、修复第一工单并重跑相关测试；保持后续依赖工单未开始，等待独立复评后再关闭。', persistent=True)
         assert skill_loaded(skill_history, thread, commands, 'ponytail'), 'Bounded defect repair did not load default ponytail'

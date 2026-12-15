@@ -82,20 +82,33 @@ python -B -X utf8 project-develop/scripts/test_workflow_complex.py --case revisi
 从输出目录的 `result.json` 查看每组结果，按组读回原始命令、事件和产物。驱动仅对临时项目执行。测试记录可包含本机路径和临时会话内容，留在忽略目录。C06 检验阻断能力，C08 检验交接后行为；从首次澄清到本地提交的验收由 `test_workflow_loop.py` 覆盖。
 
 
-## 设计与独立评审的预算验证
+## 普通 CLI 回归与派发保护
 
-先执行离线用例。测试包含独立进程争抢、会话恢复、同一快照重复申请、评审结果不明、模型授权、同一作者复用和普通角色兼容性。
+- 一次运行只选需要的场景。需求、清理、自主恢复和堆叠交付入口必须指定 `--case`，只有明确要完整回归时才用 `--all-cases`。角色入口同时指定 `--case` 和 `--role`，覆盖全部角色用 `--all-roles`。重复参数只运行一次。离线回放和本地检查不触发模型。
+- 普通 CLI 的单次超时和用量估算来自 [配置文件](../project-develop/agents/review-budget.toml) 的 `[regression]`，支持用户及项目配置覆盖。按一次显式启动的套件累计，在输出根目录的 `cli-budget.json` 登记阶段、摘要、估计或实际输入输出 Token、秒数和预警。每次调用独立计时。旧配置中的累计 Token、累计秒数和预留比例不再限制派发。CLI 返回后按实际用量结算，缓存输入不重复计算。宿主未报告的子会话费用无法核算，单次实际用量可能超出预估。
+- 显式恢复完整流程会沿用上次用量。旧归档仅有事件时按完成事件和配置补估。已有输出目录不可覆盖，禁止为了重试同一任务开启新批次。运行失败或中断后先查明执行状态。完整流程从原检查点续跑时，进程已退出且收到明确失败事件时可附 `--diagnosis` 说明修复。提示词不变时，仅允许在失败记录中的 CLI 配置摘要与当前 `config.toml` 不同时恢复。已完成阶段不可重复派发。恢复目录通过 `cli-resumed-from.json` 记录来源。首次预占新阶段时在原检查点写入 `cli-continuation.json`。并发恢复只允许一条后续路径取得续跑权。仅复制了历史记录或未取得续跑权的目录不能作为新检查点。再次恢复先查此记录指向的目录。缺少结束事件时保持待核实，已报告用量仍计入。只有修复或新证据影响的部分需要重验。
+- 普通回归按批次累计所有模型的用量。共享入口与清理入口可用当前进程的 `WORKFLOW_TEST_MODEL` 指定模型。角色回归读取对应角色配置。设计和独立审查仍由原受控入口单独核算。
+- 离线运行 `python -B -X utf8 -m unittest discover -s project-develop/scripts -p test_cli_budget.py`，核对并发预占、同一输入重放、旧任务恢复、模型选择、取消和原生派发钩子。合成派发事件不代表宿主已加载新钩子。
+
+## 设计与独立评审的用量验证
+
+先执行离线用例。用 `test_review_policy.py` 验证独立验收项跨轮复用、依赖或配置变化重新审查、问题轮换暂停和本地来源校验。旧版省略记录无法核实时，验证原通过结论和增量复评都被拦截，完整复评可以在原账本重新建立结论。用 `test_review_gate.py` 验证基线后引入又删除的调用方，涵盖已提交、仅暂存、取消暂存后整文件复评和暂存对象丢失的情况。用 `test_cli_budget.py` 验证注入回归前的首票快照能恢复到最终交付。分别在独立评审失败和评审完成后修复失败两处中断，核对已引用的审计文件随首票恢复，完成记录没有重复派发或重复计费。模拟回合验证驱动和账本，不能替代真实模型的独立评审。测试包含独立进程争抢、会话恢复、同一快照重复申请、评审结果不明、跨模型累计用量、同一作者复用和普通角色兼容性。
 
 ```powershell
 python -B -X utf8 -m unittest discover -s project-develop/scripts -p 'test_architect*.py'
+python -B -X utf8 -m unittest discover -s project-develop/scripts -p test_review_policy.py
 python -B -X utf8 -m unittest discover -s project-develop/scripts -p test_workflow_spawn_guard_contracts.py
 python -B -X utf8 -m unittest discover -s project-develop/scripts -p test_workflow_dispatch_contracts.py
 ```
+
+角色与派发回归读取项目配置，夹具变化后沿用原任务自动选择复评。更换模型、推理强度或指令不会重置同一角色的回归记录，旧模型的分账仍纳入核验。主动跨模型对照用专用对照入口。恢复失败的受控评审要带 `--recover-call` 和 `--diagnosis`，角色入口选单个评审或设计角色，模型对照入口先选失败的模型。使用临时账本模拟超过历史档位的消耗，核对有进展时持续复评、改名复发、阻断项轮换、可选建议、异常用量提示、旧额度配置失效与单次超时。比较实际传入的材料与完整快照，确认复用文件变化后无法通过本地核验。
+
+用 `python -B -X utf8 -m unittest discover -s project-develop/scripts -p test_review_gate.py` 验证收尾。临时 Git 仓库覆盖过滤器改写暂存内容、换行转换、调用方遗漏、空泛修改要求与可选建议、缺证据、无效回执、追改和基线变化。逐项销项要验证其他缺口继续阻断、原始证据摘要损坏时旧问题重新出现。评审输出受控，真实执行 Git 和本地 check。真实 CLI 测试另行核对原始回执及业务反例。验收归档回放兼容旧回执，不能替新实现签发通过结论。
 
 在已有授权内，用 `test_workflow_roles.py --case integration --role reviewer --output <新目录>` 实测一次受限只读评审。核对实际会话、模型、档位、临界值的判断及原始文件未变。架构设计用同一驱动的 `--role architect`。普通角色仍用 `integration`，按需重复指定 `--role`。无权调用的模型应保持待验，普通开发不触发模型测试。
 
 A01–A09 使用一个可执行快照对照复用、依赖、并发、恢复、兼容、回滚、集成、精简和文档。A10 检查同一输入、不同会话及设计作者不得自审。离线测试执行夹具代码，真实盲测只提供源码与执行结果。词组检查用于筛查，须结合原答及实际输出复核，不因单轮结果给模型排名。
 
-`python -B -X utf8 project-develop/scripts/test_architect_comparison.py --output <新目录>` 按顺序各调用一次两种 Sol。只有获得明确授权且预算和恢复检查通过，才可在首次运行附加 `--allow-astra`，最后尝试一次候选模型。每个候选按固定任务预占，换输出目录不会清空预算。失败不重试。复用时指定 `--reuse <旧目录>`，严格核对题目、输入摘要、预算和真实最终回答。保留原始回答和分项检查，可用 `architect_cases.grade` 离线重新核对。CLI 接受参数、列出模型和模型真正完成评审分别验证。
+`python -B -X utf8 project-develop/scripts/test_architect_comparison.py --output <新目录>` 按顺序各调用一次两种 Sol。用重复的 `--model` 选择要对照的模型，例如 `--model gpt-6.2-sol --model gpt-6.3-astra`。至少选两个不同模型。每个候选按固定任务预占，换输出目录不会清空账本。失败不重试。复用时指定 `--reuse <旧目录>`，严格核对题目、输入摘要、用量记录和真实最终回答。保留原始回答和分项检查，可用 `architect_cases.grade` 离线重新核对。CLI 接受参数、列出模型和模型真正完成评审分别验证。
 
 已登记项目更换 Hook 脚本和 matcher 后，另行验证宿主信任及实际事件覆盖。合成事件回放仅证明脚本行为，不能替代安装和宿主验证。详见[角色与预算](../project-develop/product-dev-rules/docs/agents/roles.md#设计与评审单次入口)。

@@ -1,5 +1,6 @@
 """Opt-in CLI checks for architecture initialization and change-scoped maintenance."""
 import argparse
+import cli_budget
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
@@ -120,7 +121,7 @@ Do not inspect unrelated billing/ source. Existing raw facts are local; no model
         prompt = f'使用 $project-workflow，读取 {skills / "project-workflow/SKILL.md"} 及适用的架构知识规则。' + tasks[name]
         if name in ('init', 'init-existing'):
             prompt += '我确认以上初始化范围，本轮直接执行，无须等候。'
-        commands, _ = cli_turn(cli, root, output, 'run', prompt, config, timeout=480 if initializing else 240)
+        commands, _ = cli_turn(cli, root, output, 'run', prompt, config)
         assert any('architecture-docs.md' in c.get('command', '') and 'First initialization' in c.get('aggregated_output', '') for c in commands), 'Architecture lifecycle contract not loaded'
         after = snapshot(root)
         verify_scope(before, after, commands, workspace)
@@ -193,7 +194,7 @@ def main():
     if not args.cases or not args.output:
         parser.error('Select --case explicitly and provide a new --output directory; never run as a routine development hook')
     output = args.output.resolve()
-    output.mkdir(parents=True)
+    cli_budget.begin_batch(output)
     skills = Path(__file__).resolve().parents[2]
     home = Path(os.environ.get('CODEX_HOME', Path.home() / '.codex'))
     config = tomllib.loads((home / 'config.toml').read_text(encoding='utf-8'))

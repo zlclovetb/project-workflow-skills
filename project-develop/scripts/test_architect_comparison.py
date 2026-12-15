@@ -8,8 +8,9 @@ import subprocess
 import sys
 import tempfile
 
+from review_policy import policy
 from architect_cases import fixture, grade, prompt
-from architect_run import Budget, Blocked, home, launch_cli, project_id, run_once, snapshot, verify_runtime
+from architect_run import Budget, Blocked, home, launch_cli, project_id, recovery_arguments, run_once, snapshot, verify_runtime
 
 SOL = ('gpt-6.1-sol', 'gpt-6.2-sol')
 ASTRA = 'gpt-6.3-astra'
@@ -26,7 +27,7 @@ def prior_answer(prior, budget, model, evidence, brief):
             or (prior/'brief.txt').read_text(encoding='utf-8') != brief):
         raise Blocked('Missing or changed comparison evidence. Do not retry.')
     with closing(sqlite3.connect(budget.db.as_uri() + '?mode=ro', uri=True)) as conn:
-        row = conn.execute('''SELECT thread FROM calls WHERE project=? AND task=? AND phase='review'
+        row = conn.execute('''SELECT thread FROM calls WHERE project=? AND task=? AND phase IN ('review','recheck')
                               AND state='returned' AND digest=?''', (*budget.key, digest)).fetchone()
     if row != (receipt['thread'],):
         raise Blocked('Saved review does not match the reservation')
@@ -34,16 +35,18 @@ def prior_answer(prior, budget, model, evidence, brief):
     return receipt
 
 
-def compare(root, output, model, files, brief, owner, prior=None):
+def compare(root, output, model, files, brief, owner, prior=None, recovery=None):
     target = output / model
     target.mkdir()
     # The temporary fixture and output path must never reset a model's comparison budget.
-    budget = Budget(home() / 'workflow-architect.sqlite', owner, 'architecture-benchmark-v2/' + model, deduplicate_tasks=False)
+    budget = Budget(home() / 'workflow-architect.sqlite', owner, 'architecture-benchmark-v2/' + model,
+                    deduplicate_tasks=False, model=model, limits=policy(Path(__file__).resolve().parents[2], home()))
     try:
         result = prior_answer(prior, budget, model, snapshot(root, files), brief) if prior else None
         if result is None:
-            result = run_once(budget, 'review', root, files, lambda body:
-                              launch_cli(root, brief + '\nProject files:\n' + body, model, 'high'))
+            result = run_once(budget, budget.review_phase(), root, files, lambda body, proof, timeout:
+                              launch_cli(root, brief + '\nProject files:\n' + body, model, 'high', timeout=timeout),
+                              timed=True, header_bytes=len((brief + '\nProject files:\n').encode()), **(recovery or {}))
         else:
             result['reused'] = True
         result['checks'] = grade(result['answer'])
@@ -59,15 +62,22 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', required=True, type=Path)
     parser.add_argument('--reuse', type=Path, help='Verify and reuse completed same-input model receipts')
-    parser.add_argument('--allow-astra', action='store_true', help='Explicit permission for one Astra comparison')
+    parser.add_argument('--model', action='append', choices=(*SOL, ASTRA), help='Compare selected models (default: both Sol versions)')
+    recovery_arguments(parser)
     args = parser.parse_args()
+    recovery = {}
+    if args.recover_call is not None or args.diagnosis is not None:
+        if args.recover_call is None or not args.diagnosis or args.reuse:
+            parser.error('Recover the failed candidate first with --recover-call and --diagnosis on new inputs')
+        recovery = dict(recover_call=args.recover_call, diagnosis=args.diagnosis)
+    models = list(dict.fromkeys(args.model or SOL))
+    if len(models) < 2:
+        parser.error('Choose at least two distinct models for comparison')
     output = args.output.resolve()
     output.mkdir(parents=True)
     project = Path(__file__).resolve().parents[2]
     roles = json.loads((project/'project-develop/agents/roles.json').read_text(encoding='utf-8'))['roles']
     role = roles['reviewer']
-    if args.allow_astra and roles['architect'].get('astra_candidate') != ASTRA:
-        parser.error('No configured Astra candidate for comparison')
     with tempfile.TemporaryDirectory(prefix='architect-comparison-') as folder:
         root = Path(folder)
         fixture(root)
@@ -81,10 +91,10 @@ def main():
         (output/'observations.json').write_bytes(measured)
         (output/'brief.txt').write_text(brief, encoding='utf-8')
         reviews = []
-        for model in (*SOL, *((ASTRA,) if args.allow_astra else ())):
+        for model in models:
             if snapshot(root, files)[0] != digest:
                 raise Blocked('Input changed between models')
-            result = compare(root, output, model, files, brief, project_id(project), args.reuse)
+            result = compare(root, output, model, files, brief, project_id(project), args.reuse, recovery if not reviews else None)
             if result['status'] != 'returned':
                 raise SystemExit('Unverified model. No further calls.')
             if result['thread'] in reviews or result['inputSha256'] != digest:

@@ -9,7 +9,7 @@ description: "Task router and rule adapter: default to ponytail full, use focuse
 
 先读项目 AGENTS.md 及本次需要的规程。新的交付需求先按[需求复述与确认](../project-develop/references/skill-dispatch.md#requirement-readback)给用户纠正的机会，再进入相应阶段。已有确认、记录、证据和授权继续沿用。
 
-需要委派时按[角色契约](../project-develop/product-dev-rules/docs/agents/roles.md#配置和调用)匹配职责、宿主能力与独立性，待定设计交给 architect，独立评审交给 reviewer。两者使用[同一个受控入口及任务预算](../project-develop/product-dev-rules/docs/agents/roles.md#设计与评审单次入口)。宿主限制不能免除必需的评审。
+需要委派时按[角色契约](../project-develop/product-dev-rules/docs/agents/roles.md#配置和调用)匹配职责、宿主能力与独立性，待定设计交给 architect，独立评审交给 reviewer。两者使用[同一个受控入口及任务账本](../project-develop/product-dev-rules/docs/agents/roles.md#设计与评审单次入口)。宿主限制不能免除必需的评审。
 
 | 目标 | 执行入口 |
 | --- | --- |
@@ -21,7 +21,7 @@ description: "Task router and rule adapter: default to ponytail full, use focuse
 | 已有产物的目标环境部署或回退 | 使用 [project-deploy](../project-deploy/SKILL.md)，按既有授权核对目标及操作范围。 |
 | 开发后发布 | 确定范围时记录本次变更触发的必验项，完成开发验收、必要评审及[本地交接校验](references/handoff.md)后交付产物；部署另循上行入口。 |
 
-必要编译、真实业务结果、独立评审和授权边界以[项目适配](../project-develop/references/skill-dispatch.md)为准；不能因入口简化而省略。满足完成条件后直接交付，保留未完成及下游仍需的材料。
+必要编译、真实业务结果、独立评审和授权边界以[项目适配](../project-develop/references/skill-dispatch.md)为准；不能因入口简化而省略。主会话在报告完成或提交前主动核对最终版本的必需评审，追加修改和合并后按影响范围主动复评，所有模型沿用原任务账本，以实质进展决定是否继续。工作流不设次数、累计 Token 或累计时间上限。保留单次超时，遵守宿主限制和用户授权。满足完成条件后直接交付，保留未完成及下游仍需的材料。
 
 已有授权内按[自主执行与最小人工交接](../project-develop/references/skill-dispatch.md#autonomous-execution-and-minimal-handoff)恢复问题。验证前、复验和收尾按[验证资产规则](../project-develop/references/verification-assets.md)复用证据、准备样本和保护共享输出。
 

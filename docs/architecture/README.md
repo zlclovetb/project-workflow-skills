@@ -11,7 +11,7 @@
 ## 通用规则和工具适配
 
 - [任务适配](../../project-develop/references/skill-dispatch.md)负责需求复述、授权、角色职责、验收与交付。[选择执行方式](../../project-develop/references/skill-dispatch.md#select-and-execute)时按依赖与协调需求调整分工。普通任务默认 ponytail full，需要专项时局部使用 pstack，持续协调的复杂任务由完整 poteto-mode 主导。确认窗口默认保持 5 分钟，项目可显式选用[分级等待](../../project-develop/references/skill-dispatch.md#requirement-readback)。
-- [角色契约](../../project-develop/product-dev-rules/docs/agents/roles.md)约束独立性与必需配置，[设计与评审单次 CLI](../../project-develop/scripts/architect_run.py)为 architect 和 reviewer 按项目和稳定任务编号预占设计、初审及复评额度，独立线程只读核对输入快照。其他角色继续使用原生委派。Codex 原生派发钩子仅用于已授权登记的项目。[Git 操作](../../project-develop/references/git-delivery.md)服从项目工具选择。
+- [角色契约](../../project-develop/product-dev-rules/docs/agents/roles.md)约束独立性与必需配置，[设计与评审单次 CLI](../../project-develop/scripts/architect_run.py)为 architect 和 reviewer 按项目和稳定任务编号登记设计、初审及复评用量，独立线程只读核对输入快照。[评审校验](../../project-develop/scripts/review_gate.py)按已验证的验收项、调用方和证据判断复用范围。最终本地检查核对复用记录和完整交付快照。其他角色继续使用原生委派。Codex 原生派发钩子仅用于已授权登记的项目。[Git 操作](../../project-develop/references/git-delivery.md)服从项目工具选择。
 - [测试初始化](../../project-develop/references/verification-assets.md#first-initialization)优先沿用既有测试工作区。本仓库继续使用 [Playwright-tests](../../Playwright-tests/README.md)。
 - [通用交接](../../project-workflow/references/handoff.md)定义产物、证据和操作边界。[Tomcat 交接](../../project-deploy/references/tomcat-handoff.md)负责 WAR 校验。其他部署平台由目标项目提供对应规程和工具。
 

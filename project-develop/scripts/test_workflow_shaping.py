@@ -1,5 +1,6 @@
 """Exercise installed shaping skills with real Codex CLI turns in isolated workspaces."""
 import argparse
+import cli_budget
 import hashlib
 import importlib.util
 import json
@@ -65,11 +66,12 @@ def verify_checkout_commands(commands):
 
 
 def cli_turn(cli, root, output, label, prompt, config, thread=None, persistent=False,
-             sandbox='workspace-write', schema=None, git_write=False, require_commands=True, timeout=240):
+             sandbox='workspace-write', schema=None, git_write=False, require_commands=True):
     args = ['-C', str(root), '-a', 'never', '-c', f'sandbox_mode="{sandbox}"']
-    if model := os.environ.get('WORKFLOW_TEST_MODEL'):
+    model = cli_model(config)
+    if model != 'default':
         if not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9._-]*', model):
-            raise ValueError('Invalid WORKFLOW_TEST_MODEL')
+            raise ValueError('Invalid workflow CLI model')
         args += ['-m', model]
         put(output, f'{label}.model.txt', model)
     if os.name == 'nt':
@@ -97,19 +99,8 @@ def cli_turn(cli, root, output, label, prompt, config, thread=None, persistent=F
             env.pop(key, None)
     prompt = checkout_prompt(prompt)
     put(output, f'{label}.prompt.txt', prompt)
-    with (output / f'{label}.jsonl').open('w', encoding='utf-8') as stdout, \
-            (output / f'{label}.stderr.txt').open('w', encoding='utf-8') as stderr:
-        process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=stdout, stderr=stderr,
-                                   text=True, encoding='utf-8', cwd=root, env=env)
-        try:
-            process.communicate(prompt, timeout=timeout)
-        except subprocess.TimeoutExpired:
-            if os.name == 'nt':
-                subprocess.run(['taskkill.exe', '/PID', str(process.pid), '/T', '/F'], capture_output=True)
-            else:
-                process.kill()
-            process.wait(timeout=15)
-            raise
+    process = cli_budget.run_cli(command, root, env, prompt,
+                                 output / f'{label}.jsonl', output / f'{label}.stderr.txt', model)
     assert process.returncode == 0, f'CLI failed: {process.returncode}'
     events = [json.loads(line) for line in (output / f'{label}.jsonl').read_text(encoding='utf-8').splitlines() if line.strip()]
     commands = checked_commands(events, require_commands)
@@ -651,7 +642,6 @@ No notification is actually sent; the fixture only computes a boolean. Use Pytho
 Project planning/decisions belong in docs/ if needed; do not publish or deploy.
 Host capabilities: this runner sends one stdin prompt to codex exec, then closes stdin.
 No active-turn user-input bridge is connected; user replies arrive only in later exec resume turns.
-Each process has a 240-second execution deadline.
 ''')
         put(root, 'README.md', 'Save draff\n')
         put(root, 'src/invoice.py', 'def should_notify(amount):\n    return False\n')
@@ -801,21 +791,23 @@ def main():
     mode.add_argument('--output', type=Path)
     mode.add_argument('--replay-crm', type=Path, help='Recheck archived CRM turns and artifacts offline')
     parser.add_argument('--case', action='append', choices=CASES)
+    parser.add_argument('--all-cases', action='store_true', help='Explicitly request the full live suite')
     args = parser.parse_args()
     if args.replay_crm:
-        if args.case:
+        if args.case or args.all_cases:
             parser.error('--replay-crm cannot run live cases')
         replay_crm(args.replay_crm.resolve())
         print('CRM archived decisions and artifacts passed')
         return
+    cases = cli_budget.select_cases(parser, args, CASES)
     args.output = args.output.resolve()
-    args.output.mkdir(parents=True)
+    cli_budget.begin_batch(args.output)
     cli = shutil.which('codex.cmd' if os.name == 'nt' else 'codex')
     assert cli, 'Codex CLI not found'
     config_path = Path(os.environ.get('CODEX_HOME', Path.home() / '.codex')) / 'config.toml'
     config = tomllib.loads(config_path.read_text(encoding='utf-8')) if config_path.is_file() else {}
     results = []
-    for name in dict.fromkeys(args.case or CASES):
+    for name in cases:
         results.append(run_case(name, cli, Path(__file__).resolve().parents[2], args.output, config))
         if results[-1]['status'] != 'passed':
             break

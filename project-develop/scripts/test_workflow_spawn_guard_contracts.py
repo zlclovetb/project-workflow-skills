@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -100,7 +101,10 @@ class SpawnGuardContracts(unittest.TestCase):
             self.assertIn('architect_run', denial({**self.event, 'tool_input': args}))
         args = dict(configured_settings('worker'), task_name='workflow_worker__x',
                     model='gpt-6.3-astra', message='opaque')
-        self.assertIn('architect_run', denial({**self.event, 'tool_input': args}))
+        event = {**self.event, 'tool_input': args}
+        self.assertIn('Use ', denial(event))
+        with patch('role_spawn.configured_settings', return_value=dict(configured_settings('worker'), model=args['model'])):
+            self.assertIsNone(denial(event))
 
     def test_followup_requires_a_recognizable_non_architect_target(self):
         for name in ('followup_task', 'collaboration.followup_task', 'collaborationfollowup_task'):
@@ -116,7 +120,7 @@ class SpawnGuardContracts(unittest.TestCase):
                     'target': '/root/workflow_worker__patch', 'message': message}}))
 
     def test_followup_checks_parent_and_actual_model(self):
-        with tempfile.TemporaryDirectory() as tmp, patch.dict('os.environ', CODEX_HOME=tmp):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(os, 'environ', dict(os.environ, CODEX_HOME=tmp)):
             args = {'target': 'workflow_worker__x', 'message': 'opaque'}
             event = {**self.event, 'session_id': 'main', 'tool_name': 'followup_task', 'tool_input': args}
             pair = configured_settings('worker')

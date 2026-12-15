@@ -15,8 +15,7 @@ from test_workflow_cleanup import put
 
 class ScopeContracts(unittest.TestCase):
     def architecture_case(self, name, mutation=None, ignored=('artifacts/', '.env.local', '.auth/')):
-        def cli_turn(cli, root, output, label, prompt, config, *, timeout):
-            self.assertEqual(timeout, 480 if name.startswith('init') else 240)
+        def cli_turn(cli, root, output, label, prompt, config):
             put(output, 'run.jsonl', '')
             put(root, 'docs/architecture/README.md', '# Architecture\nVerified 2026-12-03.\n'
                 '[entry](../../entry.py) [service](../../notifications/service.py)\n'

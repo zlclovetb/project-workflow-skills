@@ -25,11 +25,11 @@ class PortableRules(unittest.TestCase):
                         if path and '://' not in path:
                             target = (doc.parent / path).resolve()
                             self.assertTrue(target.is_relative_to(checkout) and target.is_file(), (doc.name, link))
-                    for resource in re.findall(r'`(project-(?:develop|workflow)/[^#`]*\.(?:md|json|ps1|py|cjs))(?:#[^`]*)?`', line):
+                    for resource in re.findall(r'`(project-(?:develop|workflow)/[^#`]*\.(?:md|json|toml|ps1|py|cjs))(?:#[^`]*)?`', line):
                         self.assertTrue((skills / resource).is_file(), (doc.name, resource))
                         resources.add(resource)
             self.assertTrue({'project-workflow/SKILL.md', 'project-develop/references/skill-dispatch.md',
-                             'project-develop/agents/roles.json'} <= resources)
+                             'project-develop/agents/roles.json', 'project-develop/agents/review-budget.toml'} <= resources)
 
 
 if __name__ == '__main__':

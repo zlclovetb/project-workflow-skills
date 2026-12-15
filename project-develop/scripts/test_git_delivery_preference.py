@@ -1,5 +1,6 @@
 """Check IDEA-first decisions with a supplied capability inventory, without Git writes."""
 import argparse
+import cli_budget
 import json
 import os
 from pathlib import Path
@@ -17,7 +18,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path, required=True)
     output = parser.parse_args().output.resolve()
-    output.mkdir(parents=True)
+    cli_budget.begin_batch(output)
     skills = Path(__file__).resolve().parents[2]
     config = tomllib.loads((Path(os.environ.get('CODEX_HOME', Path.home() / '.codex')) / 'config.toml').read_text(encoding='utf-8'))
     cli = shutil.which('codex.cmd' if os.name == 'nt' else 'codex')

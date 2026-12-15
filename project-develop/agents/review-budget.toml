@@ -1,0 +1,15 @@
+# Shared by design, independent review and all follow-ups of one task.
+[defaults]
+timeout_seconds = 240
+# Estimate host overhead and answer size when usage is unavailable.
+overhead_tokens = 24000
+legacy_tokens = 60000
+legacy_seconds = 90
+
+# Risk profiles may override single-call timeouts and snapshot_bytes.
+[normal]
+[complex]
+[critical]
+
+[regression]
+timeout_seconds = 900

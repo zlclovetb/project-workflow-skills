@@ -9,7 +9,7 @@ import json
 import os
 from pathlib import Path
 from role_spawn import MODE_DECLARATION, find_rollout
-from review_gate import RESPONSE, conclusion, diff_text, fit_diffs, git_scope, review_delta, review_states, verify_reuse
+from review_gate import RESPONSE, conclusion, diff_text, fit_diffs, git_scope, local_fix_digest, review_delta, review_states, verify_reuse
 from review_policy import Blocked, balance, charge, estimate_tokens, policy, report
 import re
 import shutil
@@ -398,10 +398,11 @@ class Budget:
                 scope['deletion_heads'] = heads
             return scope
 
-    def check(self, root, target):
-        """Read only the newest call. An older approval cannot mask a failed recheck."""
-        with closing(sqlite3.connect(self.db.as_uri() + '?mode=ro', uri=True, timeout=5)) as conn:
-            conn.execute('BEGIN')
+    def check(self, root, target, *, closure=None):
+        """An older approval cannot mask a failed recheck or changed evidence."""
+        mode = 'rw' if closure is not None else 'ro'
+        with closing(sqlite3.connect(self.db.as_uri() + '?mode=' + mode, uri=True, timeout=5)) as conn, conn:
+            conn.execute('BEGIN IMMEDIATE' if closure is not None else 'BEGIN')
             conn.row_factory = sqlite3.Row
             records = conn.execute('SELECT * FROM task_origins WHERE project=? AND task=?', self.key).fetchall()
             conn.row_factory = None
@@ -421,22 +422,42 @@ class Budget:
                 LEFT JOIN review_checks ON call_id=id
                 WHERE project=? AND task=? AND phase!='design' AND review_target=?
                 ORDER BY id DESC LIMIT 1''', (*self.key, target)).fetchone()
-            if not row or not row[1] or row[3] != 'returned' or row[4] != 'passed':
+            local = row and target == 'implementation' and row[4] == 'changes_required'
+            saved = None
+            if local and conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='local_closures'").fetchone():
+                saved = conn.execute('SELECT record,digest FROM local_closures WHERE call_id=?', (row[0],)).fetchone()
+            if closure is not None and not local:
+                raise Blocked('Local closure requires an independent implementation review with pending fixes')
+            if (not row or not row[1] or row[3] != 'returned'
+                    or (row[4] != 'passed' and not (local and (saved or closure)))):
                 reason = (row[4] or row[3]) if row else 'missing review'
                 raise Blocked('No current approval: ' + reason)
             recipe = json.loads(row[5])
-            if recipe['review'].get('open_keys'):
+            if not local and recipe['review'].get('open_keys'):
                 raise Blocked('Open review keys require fresh verification')
             history = conn.execute('''SELECT recipe FROM calls JOIN review_checks ON call_id=id
                 WHERE project=? AND task=? AND review_target=? AND state='returned' ORDER BY id DESC''',
                                    (*self.key, target))
             recipes = [json.loads(saved) for saved, in history]
             verify_reuse(recipes)
-            if review_states(recipes)[0].get('pending'):
+            pending = review_states(recipes)[0].get('pending', {})
+            if pending and not local:
                 raise Blocked('Historical review has an unresolved finding')
             if records and records[0]['record'] != recipe.get('origin'):
                 raise Blocked('The task record was not included in this approval')
-            digest, _, _, _, scope = review_packet(root, **recipe['inputs'])
+            digest, body, _, _, scope = review_packet(root, **recipe['inputs'])
+            if local:
+                record = closure if closure is not None else saved[0]
+                verified = local_fix_digest(root, record, row[0], recipes, pending, digest, json.loads(body), scope)
+                if closure is not None:
+                    conn.execute('CREATE TABLE IF NOT EXISTS local_closures('
+                                 'call_id INTEGER PRIMARY KEY, record TEXT NOT NULL, digest TEXT NOT NULL)')
+                    conn.execute('INSERT OR REPLACE INTO local_closures VALUES (?, ?, ?)', (row[0], record, verified))
+                elif verified != saved[1]:
+                    raise Blocked('Local verification record changed')
+                return dict(task=self.key[1], reviewTarget=target, reservation=row[0], thread=row[1],
+                            inputSha256=digest, disposition='locally_verified', independentDisposition=row[4],
+                            resolved=sorted(pending), evidence=record, verificationSha256=verified)
             if digest != row[2] or scope != recipe['scope']:
                 raise Blocked('Review is stale: source, evidence or Git base changed')
             return dict(task=self.key[1], reviewTarget=target, reservation=row[0], thread=row[1],
@@ -911,7 +932,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--task')
     parser.add_argument('--task-record', help='Existing local ticket under the project root')
-    parser.add_argument('--phase', required=True, choices=(*PHASES, 'check'))
+    parser.add_argument('--phase', required=True, choices=(*PHASES, 'check', 'close-local'))
     parser.add_argument('--budget-config', type=Path, help='Task timeout, snapshot and usage estimate settings (TOML)')
     parser.add_argument('--include', action='append', default=[], help='Resend an unchanged neighbor by snapshot key')
     recovery_arguments(parser)
@@ -928,7 +949,12 @@ def main():
     parser.add_argument('--author', action='append', default=[], help='Known author session ID or human contributor ID')
     args = parser.parse_args()
     try:
-        if args.phase == 'check':
+        if args.phase in ('check', 'close-local'):
+            closure = None
+            if args.phase == 'close-local':
+                if args.review_target == 'design' or len(args.evidence) != 1:
+                    raise Blocked('Use close-local with one --evidence verification record for implementation')
+                closure = args.evidence.pop()
             if (args.budget_config or args.include or args.diagnosis is not None or args.recover_call is not None
                     or args.files or args.diff or args.exclude or args.context_lines or args.evidence or args.evidence_lines
                     or args.author or args.risk != 'normal'):
@@ -948,7 +974,7 @@ def main():
             else:
                 task, origin = resolve_task(Path.cwd(), args.task, None)
             budget = Budget(db, project, task, origin=origin)
-            print(json.dumps(budget.check(root, args.review_target or 'implementation')))
+            print(json.dumps(budget.check(root, args.review_target or 'implementation', closure=closure)))
             return
         if args.phase == 'design' or args.review_target == 'design':
             if args.diff or args.exclude:

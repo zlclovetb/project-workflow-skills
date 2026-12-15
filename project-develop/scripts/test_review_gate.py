@@ -1,4 +1,5 @@
 """Review closure against real temporary Git trees and controlled CLI responses."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -61,6 +62,105 @@ class ReviewGateTests(unittest.TestCase):
             self.assertEqual(json.loads(result.stdout)['disposition'], 'passed')
         else:
             self.assertIn('pending', result.stderr)
+
+    def reviewed_fix(self, severity='P2', risk='normal', **extra):
+        fields = dict(disposition='changes_required',
+                      findings=[dict(id='page', severity=severity, detail='off by one')],
+                      local_fixes={'page': ['client.py']}, open_keys=['client.py'])
+        self.response = reply(**{**fields, **extra})
+        result = self.review(risk=risk)
+        self.assertEqual(result['disposition'], 'changes_required')
+        self.client.write_text('page_size = 11\n')
+        log = self.home / 'page.log'
+        log.write_text('11 items, 1 page, OK\n')
+        return dict(reservation=result['reservation'], risk='low',
+                    files={'client.py': hashlib.sha256(self.client.read_bytes()).hexdigest()},
+                    checks={'page': dict(status='passed', command='python test_pages.py', exitCode=0, observed='11 on one page',
+                                         log='.scratch/page.log', sha256=hashlib.sha256(log.read_bytes()).hexdigest())})
+
+    def close_fix(self, record):
+        path = self.home / 'fix.json'
+        path.write_text(json.dumps(record))
+        return self.budget.check(self.root, 'implementation', closure='.scratch/fix.json')
+
+    def test_local_cli_closes_scoped_p2_without_second_model_or_overwriting_review(self):
+        record = self.reviewed_fix()
+        self.check(False)
+        (self.home / 'fix.json').write_text(json.dumps(record))
+        def call(*args):
+            return subprocess.run([sys.executable, '-B', runner.__file__, '--task', 'scope', '--phase', *args],
+                                  cwd=self.root, env=dict(os.environ, CODEX_HOME=str(self.home)),
+                                  capture_output=True, text=True, timeout=20)
+        result = call('close-local', '--evidence', '.scratch/fix.json')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)['disposition'], 'locally_verified')
+        self.git('add', 'client.py')
+        checked = call('check')
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+        self.assertEqual(json.loads(checked.stdout), json.loads(result.stdout))
+        self.assertEqual(self.launch.call_count, 1)
+        with closing(sqlite3.connect(self.budget.db)) as db:
+            self.assertEqual(db.execute('SELECT verdict FROM review_checks').fetchall(), [('changes_required',)])
+            self.assertEqual(db.execute('SELECT count(*) FROM calls').fetchone()[0], 1)
+        (self.home / 'page.log').write_text('changed')
+        self.check(False)
+
+    def test_local_rejects_wrong_scope_incomplete_or_stale_proof(self):
+        record = self.reviewed_fix()
+        check = record['checks']['page']
+        for bad in (dict(risk='high'), dict(reservation=999), dict(files={'client.py': 'old'}),
+                    dict(checks={}), dict(checks={'page': dict(check, exitCode=1)}),
+                    dict(checks={'page': dict(check, sha256='bad')}),
+                    dict(checks={'page': dict(check, status='failed')}),
+                    dict(checks={'page': dict(check, log='../outside')})):
+            with self.subTest(bad=bad), self.assertRaises((runner.Blocked, ValueError)):
+                self.close_fix({**record, **bad})
+        self.close_fix(record)
+        self.client.write_text('page_size = 12\n')
+        with self.assertRaises(runner.Blocked):
+            self.budget.check(self.root, 'implementation')
+
+    def test_local_closure_stops_on_additional_open_keys(self):
+        with self.assertRaises(runner.Blocked):
+            self.close_fix(self.reviewed_fix(open_keys=['client.py', 'another.py']))
+
+    def test_local_closure_detects_rewritten_report(self):
+        record = self.reviewed_fix()
+        self.close_fix(record)
+        record['checks']['page']['observed'] = 'different result'
+        (self.home / 'fix.json').write_text(json.dumps(record))
+        with self.assertRaisesRegex(runner.Blocked, 'record changed'):
+            self.budget.check(self.root, 'implementation')
+
+    def test_local_closure_stops_on_unreviewed_neighbor(self):
+        record = self.reviewed_fix()
+        (self.root / 'other.py').write_text('changed')
+        with self.assertRaisesRegex(ValueError, 'Unreviewed'):
+            self.close_fix(record)
+
+    def test_local_closure_does_not_survive_new_independent_review(self):
+        record = self.reviewed_fix()
+        self.close_fix(record)
+        self.client.write_text('page_size = 17\n')
+        self.response = reply(disposition='changes_required', findings=[dict(id='page', severity='P1', detail='regression')])
+        self.review('recheck')
+        self.check(False)
+
+    def test_local_closure_cannot_clear_critical_review(self):
+        with self.assertRaises(runner.Blocked):
+            self.close_fix(self.reviewed_fix(risk='critical'))
+
+    def test_local_closure_cannot_clear_severe_issue(self):
+        with self.assertRaises(runner.Blocked):
+            self.close_fix(self.reviewed_fix(severity='P1'))
+
+    def test_local_closure_requires_scoped_independent_permission(self):
+        with self.assertRaises(runner.Blocked):
+            self.close_fix(self.reviewed_fix(local_fixes={}))
+
+    def test_local_closure_cannot_clear_unknown_gaps(self):
+        with self.assertRaises(runner.Blocked):
+            self.close_fix(self.reviewed_fix(gaps=['authorization behavior not tested']))
 
     def test_contradictory_and_incomplete_responses_never_pass(self):
         for value, expected in [

@@ -21,7 +21,7 @@ description: "Task router and rule adapter: default to ponytail full, use focuse
 | 已有产物的目标环境部署或回退 | 使用 [project-deploy](../project-deploy/SKILL.md)，按既有授权核对目标及操作范围。 |
 | 开发后发布 | 确定范围时记录本次变更触发的必验项，完成开发验收、必要评审及[本地交接校验](references/handoff.md)后交付产物；部署另循上行入口。 |
 
-必要编译、真实业务结果、独立评审和授权边界以[项目适配](../project-develop/references/skill-dispatch.md)为准；不能因入口简化而省略。主会话在报告完成或提交前主动核对最终版本的必需评审，追加修改和合并后按影响范围主动复评，所有模型沿用原任务账本，以实质进展决定是否继续。工作流不设次数、累计 Token 或累计时间上限。保留单次超时，遵守宿主限制和用户授权。满足完成条件后直接交付，保留未完成及下游仍需的材料。
+必要编译、真实业务结果、独立评审和授权边界以[项目适配](../project-develop/references/skill-dispatch.md)为准；不能因入口简化而省略。主会话按[风险与完成条件](../project-develop/references/skill-dispatch.md#acceptance-and-closure)判断是否初审。初审后，范围明确的普通修复由主会话复验并在本地关闭，重大风险或范围变化才发起必要的独立复评。提交前核对最终版本，已有提交授权且满足条件时直接提交，不例行询问复评豁免。所有模型沿用原任务账本，以实质进展决定是否继续。工作流不设次数、累计 Token 或累计时间上限。保留单次超时，遵守宿主限制和用户授权。满足完成条件后直接交付，保留未完成及下游仍需的材料。
 
 已有授权内按[自主执行与最小人工交接](../project-develop/references/skill-dispatch.md#autonomous-execution-and-minimal-handoff)恢复问题。验证前、复验和收尾按[验证资产规则](../project-develop/references/verification-assets.md)复用证据、准备样本和保护共享输出。
 

@@ -24,6 +24,13 @@ mapping each independently verified prior blocking id to a nonempty array
 of exact supplied evidence keys showing that issue is fixed. This can record
 a fix even when unrelated issues or gaps remain. Never return passed with
 unresolved open_keys. Legacy cleared lists do not authorize omissions.
+For ordinary, reversible P2 defects only, include local_fixes mapping each
+eligible lowercase finding id to the exact reviewed source file keys that
+may be corrected and verified locally, e.g. {"page":["client.py"]}. List
+only those affected keys in open_keys if no other risk remains. Never allow
+local closure for security, permissions, identity, data integrity, migration,
+public contract changes, uncertain scope or required independent rechecks.
+Omit local_fixes if any such risk or coverage gap remains.
 For each independently passed acceptance item give verified_units, an object
 keyed by stable criterion or module id. Each value is an object with arrays
 files (passed source keys), dependencies (all relevant caller, interface,
@@ -199,10 +206,84 @@ def conclusion(answer, evidence, target, previous):
         state['verified_units'] = result.get('verified_units', {})
         state['open_keys'] = result.get('open_keys', [])
         state['evidence'] = result['evidence']
+    if result.get('local_fixes') and result['disposition'] == 'changes_required':
+        state['local_fixes'] = result['local_fixes']
+        state['evidence'] = result['evidence']
     if claims is not None:
         state['resolved_evidence'] = verified
         state['evidence'] = result['evidence']
     return verdict, state
+
+
+def local_fix_digest(root, record, call_id, history, pending, digest, contents, scope):
+    """Verify the lead's regression evidence without changing the independent verdict."""
+    recipe = history[0]
+    review = recipe['review']
+    fixes = review.get('local_fixes')
+    if (not pending or not isinstance(fixes, dict) or set(fixes) != set(pending)
+            or recipe['full'] or scope != recipe['scope'] or not recipe['inputs']['verify_git']
+            or review['gaps'] or not valid_coverage(review['coverage'])
+            or not recipe['proof'] or set(review['evidence']) != recipe['proof'].keys()):
+        raise Blocked('Independent recheck required: missing low-risk scope or changed baseline')
+    for old in history:
+        for item in old['review'].get('findings', []):
+            if (isinstance(item, dict) and item['id'].casefold() in pending
+                    and item['severity'] in ('P0', 'P1')):
+                raise Blocked('High-risk findings require independent recheck')
+    ordinary = {f['id'].casefold() for f in review['findings']
+                if isinstance(f, dict) and f['severity'] == 'P2'}
+    if set(pending) != ordinary:
+        raise Blocked('Unclassified or historical findings require independent recheck')
+
+    old_hashes = {**recipe['support'], **recipe['hashes']}
+    changed = {k for k, text in contents.items() if old_hashes.get(k) != hashlib.sha256(text.encode()).hexdigest()}
+    allowed = recipe['hashes'].keys() - recipe['proof'].keys() - {recipe['origin']} - set(recipe.get('reused', []))
+    if scope:
+        allowed &= set(scope['changed'])
+    if (contents.keys() != old_hashes.keys() or not changed or not changed <= allowed
+            or not set(review.get('open_keys', [])) <= changed):
+        raise Blocked('Local fixes require a scoped source change and unchanged supporting evidence')
+    eligible = set()
+    for paths in fixes.values():
+        if (not isinstance(paths, list) or not all(isinstance(k, str) and k in allowed for k in paths)
+                or not changed.intersection(paths)):
+            raise Blocked('Missing reviewed fix path')
+        eligible.update(paths)
+    if not changed <= eligible:
+        raise Blocked('Fix exceeds the independently identified scope')
+    for unit in recipe.get('retained', {}).values():
+        if changed.intersection(unit['dependencies']):
+            raise Blocked('A retained review depends on the fix; independent recheck required')
+
+    def read(key):
+        if not isinstance(key, str) or not key.strip():
+            raise Blocked('Expected project-relative evidence path')
+        path = (root / key).resolve()
+        if path.relative_to(root).as_posix() != key or not path.is_file():
+            raise Blocked('Missing or aliased local evidence')
+        data = path.read_bytes()
+        if not data.strip():
+            raise Blocked('Empty local evidence')
+        return data
+
+    raw = read(record)
+    result = json.loads(raw, object_pairs_hook=unique_object)
+    if (not isinstance(result, dict) or result.get('risk') != 'low'
+            or type(result.get('reservation')) is not int or result['reservation'] != call_id
+            or not isinstance(result.get('checks'), dict) or result['checks'].keys() != pending.keys()
+            or result.get('files') != {k: hashlib.sha256(read(k)).hexdigest() for k in changed}):
+        raise Blocked('Local verification does not match the review, source or pending findings')
+    for check in result['checks'].values():
+        if (not isinstance(check, dict) or check.get('status') != 'passed'
+                or type(check.get('exitCode')) is not int or check['exitCode'] != 0
+                or not all(isinstance(check.get(k), str) and check[k].strip() for k in ('command', 'observed', 'log'))):
+            raise Blocked('Missing successful regression check')
+        log = check['log']
+        if (log == record or log in old_hashes or any(k.startswith(log + '#L') for k in old_hashes)
+                or check.get('sha256') in old_hashes.values()
+                or hashlib.sha256(read(log)).hexdigest() != check.get('sha256')):
+            raise Blocked('Missing, stale or reused regression output')
+    return hashlib.sha256(digest.encode() + raw).hexdigest()
 
 
 def fit_diffs(packet, available, include):

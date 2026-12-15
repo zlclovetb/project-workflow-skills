@@ -92,6 +92,8 @@ python -B -X utf8 project-develop/scripts/test_workflow_complex.py --case revisi
 
 ## 设计与独立评审的用量验证
 
+在仓库根目录运行 `python -B -X utf8 -m unittest discover -s project-develop/scripts -p test_review_gate.py -k test_local_` 可在临时 Git 仓库验证普通修复关闭、暂存读回、高风险拦截和证据失效。评审回复使用夹具，真实调用本地 CLI 的 `close-local` 与 `check`，不请求模型。
+
 先执行离线用例。用 `test_review_policy.py` 验证独立验收项跨轮复用、依赖或配置变化重新审查、问题轮换暂停和本地来源校验。旧版省略记录无法核实时，验证原通过结论和增量复评都被拦截，完整复评可以在原账本重新建立结论。用 `test_review_gate.py` 验证基线后引入又删除的调用方，涵盖已提交、仅暂存、取消暂存后整文件复评和暂存对象丢失的情况。用 `test_cli_budget.py` 验证注入回归前的首票快照能恢复到最终交付。分别在独立评审失败和评审完成后修复失败两处中断，核对已引用的审计文件随首票恢复，完成记录没有重复派发或重复计费。模拟回合验证驱动和账本，不能替代真实模型的独立评审。测试包含独立进程争抢、会话恢复、同一快照重复申请、评审结果不明、跨模型累计用量、同一作者复用和普通角色兼容性。
 
 ```powershell

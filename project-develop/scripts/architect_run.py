@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 from role_spawn import MODE_DECLARATION, find_rollout
 from review_gate import RESPONSE, conclusion, diff_text, fit_diffs, git_scope, local_fix_digest, review_delta, review_states, verify_reuse
+from workflow_checks import output_path, run_tests
 from review_policy import Blocked, balance, charge, estimate_tokens, policy, report
 import re
 import shutil
@@ -158,7 +159,11 @@ class Budget:
                 excluded=(), proof_hashes=None, root=None, packet=None, include=(), diagnosis=None, recover_call=None):
         if phase not in PHASES or review_target not in ('design', 'implementation'):
             raise Blocked('Unknown phase')
-        with closing(sqlite3.connect(self.db, timeout=5)) as conn, conn:
+        preview = packet and packet.get('preview')
+        with closing(sqlite3.connect(':memory:' if preview else self.db, timeout=5)) as conn, conn:
+            if preview and self.db.is_file():
+                with closing(sqlite3.connect(self.db.as_uri() + '?mode=ro', uri=True)) as original:
+                    original.backup(conn)
             conn.execute('BEGIN IMMEDIATE')
             conn.execute('''CREATE TABLE IF NOT EXISTS calls(
                 id INTEGER PRIMARY KEY, project TEXT NOT NULL, task TEXT NOT NULL,
@@ -398,7 +403,84 @@ class Budget:
                 scope['deletion_heads'] = heads
             return scope
 
-    def check(self, root, target, *, closure=None):
+    def status(self, root, *, minor=False, paused=False, usage_file=None):
+        '''Plan the next internal step without granting permission or calling the model.'''
+        rows = []
+        if self.db.exists():
+            with closing(sqlite3.connect(self.db.as_uri() + '?mode=ro', uri=True)) as conn:
+                tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                if 'calls' in tables:
+                    usage = 'model,tokens,estimated' if 'review_usage' in tables else 'NULL,NULL,NULL'
+                    join = 'LEFT JOIN review_usage ON call_id=id' if 'review_usage' in tables else ''
+                    target = 'review_target' if 'review_target' in {r[1] for r in conn.execute('PRAGMA table_info(calls)')} else "'implementation'"
+                    rows = conn.execute(f'SELECT phase,state,{target},{usage} FROM calls {join} '
+                                        'WHERE project=? AND task=? ORDER BY id', self.key).fetchall()
+        totals = {}
+        def add(stage, model, tokens, estimated):
+            bucket = totals.setdefault(stage + '/' + (model or 'unknown'),
+                                       dict(calls=0, measuredTokens=0, estimatedTokens=0, missing=0))
+            bucket['calls'] += 1
+            if tokens is None:
+                bucket['missing'] += 1
+            else:
+                bucket['estimatedTokens' if estimated else 'measuredTokens'] += tokens
+        for phase, state, target, model, tokens, estimated in rows:
+            add(phase, model, tokens, estimated)
+        if usage_file:
+            stages = json.loads(usage_file.read_text(encoding='utf-8-sig'))
+            if not isinstance(stages, list):
+                raise Blocked('Expected a task CLI usage ledger')
+            for item in stages:
+                if (not isinstance(item, dict) or not isinstance(item.get('stage'), str)
+                        or not isinstance(item.get('model', ''), str) or type(item.get('tokens')) is not int
+                        or item['tokens'] < 0 or type(item.get('estimated', True)) is not bool):
+                    raise Blocked('Invalid CLI usage entry')
+                add('cli/' + item['stage'], item.get('model'), item['tokens'], item.get('estimated', True))
+        result = dict(task=self.key[1], usage=totals)
+        if any(row[1] not in ('returned', 'reconciled') for row in rows):
+            return dict(result, next='diagnose')
+        if any(row[0] != 'design' and row[2] == 'implementation' for row in rows):
+            try:
+                approval = self.check(root, 'implementation')
+            except (Blocked, ValueError, OSError) as exc:
+                result['reason'] = str(exc)
+            else:
+                return dict(result, next='ready', approval=approval)
+            try:
+                prepared = self.check(root, 'implementation', prepare=True, plan=True)
+            except (Blocked, ValueError, OSError):
+                pass
+            else:
+                return dict(result, **prepared)
+        elif minor and not rows:
+            return dict(result, next='lead-verify')
+        return dict(result, next='pending' if paused else self.review_phase())
+
+    def verify(self, root, record, command):
+        """Only a successful execution against the same reviewed revision can attest a report."""
+        before = self.check(root, 'implementation', prepare=True)
+        dest = output_path(root, record)
+        if not command:
+            raise Blocked('Supply the regression command with --run')
+        with closing(sqlite3.connect(self.db, timeout=5)) as conn, conn:
+            conn.execute('CREATE TABLE IF NOT EXISTS verification_runs('
+                         'id INTEGER PRIMARY KEY, call_id INTEGER NOT NULL, input_sha TEXT NOT NULL, digest TEXT)')
+            run_id = conn.execute('INSERT INTO verification_runs(call_id,input_sha) VALUES (?,?)',
+                                  (before['reservation'], before['inputSha256'])).lastrowid
+        check = run_tests(root, record + '.log', command, self.limits['timeout_seconds'])
+        if self.check(root, 'implementation', prepare=True) != before:
+            raise Blocked('Review inputs changed during regression')
+        check['observed'] = f"{check['counts']['passed']} regression tests passed"
+        report = dict(before, risk='low', checks={k: check for k in before['issues']})
+        raw = json.dumps(report, ensure_ascii=False, indent=2).encode()
+        with dest.open('xb') as stream:
+            stream.write(raw)
+        verified = hashlib.sha256(before['inputSha256'].encode() + raw).hexdigest()
+        with closing(sqlite3.connect(self.db, timeout=5)) as conn, conn:
+            conn.execute('UPDATE verification_runs SET digest=? WHERE id=?', (verified, run_id))
+        return self.check(root, 'implementation', closure=record)
+
+    def check(self, root, target, *, closure=None, prepare=False, plan=False):
         """An older approval cannot mask a failed recheck or changed evidence."""
         mode = 'rw' if closure is not None else 'ro'
         with closing(sqlite3.connect(self.db.as_uri() + '?mode=' + mode, uri=True, timeout=5)) as conn, conn:
@@ -426,10 +508,10 @@ class Budget:
             saved = None
             if local and conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='local_closures'").fetchone():
                 saved = conn.execute('SELECT record,digest FROM local_closures WHERE call_id=?', (row[0],)).fetchone()
-            if closure is not None and not local:
+            if (prepare or closure is not None) and not local:
                 raise Blocked('Local closure requires an independent implementation review with pending fixes')
             if (not row or not row[1] or row[3] != 'returned'
-                    or (row[4] != 'passed' and not (local and (saved or closure)))):
+                    or (row[4] != 'passed' and not (local and (prepare or saved or closure)))):
                 reason = (row[4] or row[3]) if row else 'missing review'
                 raise Blocked('No current approval: ' + reason)
             recipe = json.loads(row[5])
@@ -447,8 +529,21 @@ class Budget:
                 raise Blocked('The task record was not included in this approval')
             digest, body, _, _, scope = review_packet(root, **recipe['inputs'])
             if local:
-                record = closure if closure is not None else saved[0]
+                if plan and digest == row[2]:
+                    return dict(next='fix', issues=sorted(pending))
+                record = None if prepare else (closure if closure is not None else saved[0])
                 verified = local_fix_digest(root, record, row[0], recipes, pending, digest, json.loads(body), scope)
+                if prepare and not plan:
+                    return dict(reservation=row[0], inputSha256=digest, files=verified, issues=sorted(pending))
+                run = None
+                if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='verification_runs'").fetchone():
+                    run = conn.execute('SELECT digest,input_sha FROM verification_runs WHERE call_id=? ORDER BY id DESC LIMIT 1',
+                                       (row[0],)).fetchone()
+                if plan:
+                    step = 'diagnose' if run and run[1] == digest else 'verify-local'
+                    return dict(next=step, issues=sorted(pending))
+                if not run or run[0] != verified:
+                    raise Blocked('Local verification record changed or unverified. Run the regression with --phase verify')
                 if closure is not None:
                     conn.execute('CREATE TABLE IF NOT EXISTS local_closures('
                                  'call_id INTEGER PRIMARY KEY, record TEXT NOT NULL, digest TEXT NOT NULL)')
@@ -601,7 +696,7 @@ def review_packet(root, files, evidence, evidence_lines, context_lines, diffs, e
 
 def run_once(budget, phase, root, files, launch, *, review_target='implementation', authors=(), evidence=(),
              evidence_lines=(), diffs=(), excluded=(), context_lines=(), guarded=False, full=False,
-             include=(), diagnosis=None, header_bytes=0, timed=False, recover_call=None):
+             include=(), diagnosis=None, header_bytes=0, timed=False, recover_call=None, preview=False):
     inputs = dict(files=list(files), evidence=list(evidence), evidence_lines=list(evidence_lines),
                   diffs=list(diffs), excluded=list(excluded), context_lines=list(context_lines),
                   max_bytes=budget.limits.get('snapshot_bytes'),
@@ -616,6 +711,21 @@ def run_once(budget, phase, root, files, launch, *, review_target='implementatio
                 inputs['deletion_heads'] = prior['deletion_heads']
     index_blobs = {}
     digest, body, material, proof, scope = review_packet(root, **inputs, index_blobs=index_blobs)
+    if inputs['verify_git'] and phase == 'recheck' and not full and budget.db.is_file():
+        with closing(sqlite3.connect(budget.db.as_uri() + '?mode=ro', uri=True)) as conn:
+            local = conn.execute("SELECT 1 FROM sqlite_master WHERE name='local_closures'").fetchone()
+            if local:
+                local = conn.execute('SELECT 1 FROM local_closures WHERE call_id=(SELECT MAX(id) FROM calls '
+                                     "WHERE project=? AND task=? AND phase!='design' AND review_target='implementation')",
+                                     budget.key).fetchone()
+        if local:
+            try:
+                current = budget.check(root, review_target)
+            except (Blocked, ValueError, OSError):
+                pass
+            else:
+                if current['disposition'] == 'locally_verified' and current['inputSha256'] == digest:
+                    raise Blocked('Already locally verified. Reuse the current check.')
     hashes = {k: hashlib.sha256(v.encode()).hexdigest() for k, v in material.items()}
     semantic = {key: material_hash(key, value) for key, value in material.items()}
     # Reject a second model call for the same source repackaged as --file vs --diff.
@@ -632,7 +742,7 @@ def run_once(budget, phase, root, files, launch, *, review_target='implementatio
         diagnosis = ' '.join(diagnosis.split())
     if diagnosis is not None and not diagnosis:
         raise Blocked('Supply a bounded root cause and correction')
-    packet = dict(body=body, sent=body, guarded=guarded, full=full, previous={}, origin=budget.origin, excluded=list(excluded),
+    packet = dict(body=body, sent=body, preview=preview, guarded=guarded, full=full, previous={}, origin=budget.origin, excluded=list(excluded),
                   hashes={**hashes, **proof_hashes}, proof=proof_hashes, scope=scope, header_bytes=header_bytes,
                   support={k: hashlib.sha256(v.encode()).hexdigest() for k, v in contents.items() if k not in material})
     if guarded:
@@ -645,6 +755,11 @@ def run_once(budget, phase, root, files, launch, *, review_target='implementatio
                             scope=scope, excluded=excluded, proof_hashes=proof_hashes, root=root.resolve(),
                             packet=packet, include=include, diagnosis=diagnosis, recover_call=recover_call)
     admission = packet['admission']
+    if preview:
+        return dict(phase=phase, inputSha256=digest, estimatedTokens=admission['estimatedTokens'],
+                    fullBytes=len(body.encode()), sentBytes=len(packet['sent'].encode()),
+                    headerBytes=packet['header_bytes'],
+                    reused=packet.get('reused', []), compactDiffs=packet.get('compact', []))
     recipe = None
     if guarded:
         context = contents.keys() - material.keys() - proof_hashes.keys()
@@ -853,7 +968,7 @@ def launch_cli(root, prompt, model, effort, *, timeout=None):
 
 def execute(root, task, phase, files, brief, *, risk='normal', project_root=None, regression=False,
             review_target=None, authors=(), evidence=(), evidence_lines=(), task_record=None, diffs=(), excluded=(), context_lines=(),
-            budget_config=None, include=(), diagnosis=None, recover_call=None):
+            budget_config=None, include=(), diagnosis=None, recover_call=None, preview=False):
     role_name = 'architect' if phase == 'design' else 'reviewer'
     authors = tuple(dict.fromkeys(author.strip().casefold() for author in authors))
     if phase == 'design' and (review_target is not None or authors):
@@ -913,7 +1028,7 @@ def execute(root, task, phase, files, brief, *, risk='normal', project_root=None
                       'Evidence keys: ' + json.dumps(proof, ensure_ascii=False) + '\n')
         return launch_cli(root, header + 'Project files:\n' + body, model, effort, timeout=timeout)
 
-    result = run_once(budget, phase, root, files, launch, guarded=guarded, timed=True, full=risk == 'critical',
+    result = run_once(budget, phase, root, files, launch, guarded=guarded, timed=True, preview=preview, full=risk == 'critical',
                       diffs=diffs, excluded=excluded,
                       context_lines=context_lines, include=include, diagnosis=diagnosis,
                       header_bytes=len((prompt + (RESPONSE if guarded else '') + 'Project files:\n').encode()),
@@ -932,7 +1047,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--task')
     parser.add_argument('--task-record', help='Existing local ticket under the project root')
-    parser.add_argument('--phase', required=True, choices=(*PHASES, 'check', 'close-local'))
+    parser.add_argument('--phase', required=True, choices=(*PHASES, 'check', 'close-local', 'verify', 'status'))
+    parser.add_argument('--preview', action='store_true')
+    parser.add_argument('--run', nargs=argparse.REMAINDER, help='Authorized regression command and arguments')
+    parser.add_argument('--usage-file', type=Path, help='Task CLI stage ledger (status only)')
+    parser.add_argument('--minor', action='store_true', help='Lead-only low-risk task (status only)')
+    parser.add_argument('--paused', action='store_true', help='Independent model unavailable or unauthorized (status only)')
     parser.add_argument('--budget-config', type=Path, help='Task timeout, snapshot and usage estimate settings (TOML)')
     parser.add_argument('--include', action='append', default=[], help='Resend an unchanged neighbor by snapshot key')
     recovery_arguments(parser)
@@ -949,11 +1069,17 @@ def main():
     parser.add_argument('--author', action='append', default=[], help='Known author session ID or human contributor ID')
     args = parser.parse_args()
     try:
-        if args.phase in ('check', 'close-local'):
+        if args.run is not None and args.phase != 'verify':
+            raise Blocked('--run requires verify')
+        if (args.minor or args.paused or args.usage_file) and args.phase != 'status':
+            raise Blocked('--minor and --paused are for status only')
+        if args.phase in ('check', 'close-local', 'verify', 'status'):
+            if args.preview or (args.phase == 'status' and args.review_target):
+                raise Blocked('Preview is for model phases. Status covers implementation.')
             closure = None
-            if args.phase == 'close-local':
+            if args.phase in ('verify', 'close-local'):
                 if args.review_target == 'design' or len(args.evidence) != 1:
-                    raise Blocked('Use close-local with one --evidence verification record for implementation')
+                    raise Blocked('Use verify or close-local with one --evidence verification record for implementation')
                 closure = args.evidence.pop()
             if (args.budget_config or args.include or args.diagnosis is not None or args.recover_call is not None
                     or args.files or args.diff or args.exclude or args.context_lines or args.evidence or args.evidence_lines
@@ -962,7 +1088,9 @@ def main():
             root = checkout_root(Path.cwd())
             db = home() / 'workflow-architect.sqlite'
             project = project_id(root)
-            if args.task_record:
+            if args.phase == 'status':
+                task, origin = resolve_task(Path.cwd(), args.task, args.task_record, project=project)
+            elif args.task_record:
                 # The saved recipe re-reads and hashes this ticket with its original limits.
                 origin = Path(args.task_record).resolve(strict=True).relative_to(root).as_posix()
                 with closing(sqlite3.connect(db.as_uri() + '?mode=ro', uri=True)) as conn:
@@ -973,8 +1101,22 @@ def main():
                 task = row[0]
             else:
                 task, origin = resolve_task(Path.cwd(), args.task, None)
-            budget = Budget(db, project, task, origin=origin)
-            print(json.dumps(budget.check(root, args.review_target or 'implementation', closure=closure)))
+            budget = Budget(db, project, task, origin=origin,
+                            limits=policy(root, home()) if args.phase == 'verify' else None)
+            if args.phase == 'verify':
+                result = budget.verify(root, closure, args.run)
+            elif args.phase == 'status':
+                result = budget.status(root, minor=args.minor, paused=args.paused, usage_file=args.usage_file)
+                # Saving development work never changes the review verdict or grants Git permission.
+                step = result['next']
+                if step in ('review', 'recheck', 'pending'):
+                    step = 'verify-and-record-pending'
+                elif step == 'ready':
+                    step = result['approval']['disposition']
+                result['developmentSave'] = step
+            else:
+                result = budget.check(root, args.review_target or 'implementation', closure=closure)
+            print(json.dumps(result))
             return
         if args.phase == 'design' or args.review_target == 'design':
             if args.diff or args.exclude:
@@ -985,11 +1127,11 @@ def main():
                           risk=args.risk, review_target=args.review_target, authors=args.author, evidence=args.evidence,
                           evidence_lines=args.evidence_lines, task_record=args.task_record,
                           diffs=args.diff, excluded=args.exclude, context_lines=args.context_lines,
-                          budget_config=args.budget_config, include=args.include, diagnosis=args.diagnosis, recover_call=args.recover_call)
+                          budget_config=args.budget_config, preview=args.preview, include=args.include, diagnosis=args.diagnosis, recover_call=args.recover_call)
     except (Blocked, ValueError, KeyError, OSError, sqlite3.Error, subprocess.SubprocessError) as exc:
         parser.exit(1, f'Design or review pending: {exc}\n')
     print(json.dumps(receipt, ensure_ascii=False))
-    if args.phase != 'design' and receipt['disposition'] != 'passed':
+    if not args.preview and args.phase != 'design' and receipt['disposition'] != 'passed':
         raise SystemExit(2)
 
 

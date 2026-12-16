@@ -4,6 +4,8 @@
 
 | 验证范围 | 命令 |
 | --- | --- |
+| 普通角色派发和复用 | `python -B -X utf8 -m unittest discover -s project-develop/scripts -p test_cli_budget.py -k NativeGuardTests`。验证模板与正文去重、旧账本兼容、同一通知重复到达和新证据续做。 |
+| 无人值守调度、待审开发保存与正式验收隔离、只读预览、回归记录、分项复用和重复调用保护 | `python -B -X utf8 -m unittest discover -s project-develop/scripts -p "test_review*.py"`。使用临时 Git 和真实本地测试进程，模型回答由夹具提供。 |
 | 需求复述、等待、放行与完成条件的受控场景 | `python -B -X utf8 -m unittest discover -s project-develop/scripts -p test_workflow_outcome_contracts.py` |
 | 独立复评、委派顺序与只读写入范围 | 分别用上面的命令运行 `test_workflow_dispatch_contracts.py` 和 `test_workflow_scope_contracts.py` |
 | 规格验收编号和记录读取 | `python -B -X utf8 -m unittest discover -s project-workflow/scripts -p test_acceptance_records.py` |
@@ -92,7 +94,9 @@ python -B -X utf8 project-develop/scripts/test_workflow_complex.py --case revisi
 
 ## 设计与独立评审的用量验证
 
-在仓库根目录运行 `python -B -X utf8 -m unittest discover -s project-develop/scripts -p test_review_gate.py -k test_local_` 可在临时 Git 仓库验证普通修复关闭、暂存读回、高风险拦截和证据失效。评审回复使用夹具，真实调用本地 CLI 的 `close-local` 与 `check`，不请求模型。
+先按[维护要求](../project-workflow/references/workflow-foundation.md#维护要求)选择场景。以下多角色、强制独立复评、故障注入和模型对照属于指定测试场景，不会成为日常任务的默认步骤。材料大小、预估 Token 和实测用量分别报告。
+
+在仓库根目录运行 `python -B -X utf8 -m unittest discover -s project-develop/scripts -p test_review_gate.py -k test_local_` 可在临时 Git 仓库验证普通修复关闭、暂存读回、高风险拦截和证据失效。评审回复使用夹具，真实调用本地 CLI 的 `verify --run` 和 `check`，不请求模型。`close-local` 仅兼容执行器已验证的记录，手填成功记录不能放行。
 
 先执行离线用例。用 `test_review_policy.py` 验证独立验收项跨轮复用、依赖或配置变化重新审查、问题轮换暂停和本地来源校验。旧版省略记录无法核实时，验证原通过结论和增量复评都被拦截，完整复评可以在原账本重新建立结论。用 `test_review_gate.py` 验证基线后引入又删除的调用方，涵盖已提交、仅暂存、取消暂存后整文件复评和暂存对象丢失的情况。用 `test_cli_budget.py` 验证注入回归前的首票快照能恢复到最终交付。分别在独立评审失败和评审完成后修复失败两处中断，核对已引用的审计文件随首票恢复，完成记录没有重复派发或重复计费。模拟回合验证驱动和账本，不能替代真实模型的独立评审。测试包含独立进程争抢、会话恢复、同一快照重复申请、评审结果不明、跨模型累计用量、同一作者复用和普通角色兼容性。
 
@@ -113,4 +117,4 @@ A01–A09 使用一个可执行快照对照复用、依赖、并发、恢复、�
 
 `python -B -X utf8 project-develop/scripts/test_architect_comparison.py --output <新目录>` 按顺序各调用一次两种 Sol。用重复的 `--model` 选择要对照的模型，例如 `--model gpt-6.2-sol --model gpt-6.3-astra`。至少选两个不同模型。每个候选按固定任务预占，换输出目录不会清空账本。失败不重试。复用时指定 `--reuse <旧目录>`，严格核对题目、输入摘要、用量记录和真实最终回答。保留原始回答和分项检查，可用 `architect_cases.grade` 离线重新核对。CLI 接受参数、列出模型和模型真正完成评审分别验证。
 
-已登记项目更换 Hook 脚本和 matcher 后，另行验证宿主信任及实际事件覆盖。合成事件回放仅证明脚本行为，不能替代安装和宿主验证。详见[角色与预算](../project-develop/product-dev-rules/docs/agents/roles.md#设计与评审单次入口)。
+已登记项目更换 Hook 脚本和 matcher 后，另行验证宿主信任及实际事件覆盖。合成事件回放仅证明脚本行为，不能替代安装和宿主验证。详见[角色与用量记录](../project-develop/product-dev-rules/docs/agents/roles.md#设计与评审单次入口)。

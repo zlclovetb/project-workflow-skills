@@ -12,7 +12,7 @@
 
 ## 需求澄清与实施边界
 
-见 `#scope-and-authorization`。
+见 `#requirement-readback` 和 `#scope-and-authorization`。
 
 ## 对照现有实现
 
@@ -24,7 +24,7 @@
 
 ## 复评与验证的停止条件
 
-见 `#acceptance-and-closure`。
+见 `#progress-and-reuse`、`#acceptance-and-closure` 和[内部调度](roles.md#内部调度)。
 
 ## 基础业务完成条件
 
@@ -64,4 +64,4 @@
 
 ## 按职责委派
 
-见 `#workflow-overrides`。
+见 `#workflow-overrides`、`#progress-and-reuse` 和[角色选择](roles.md#角色与模型配置)。

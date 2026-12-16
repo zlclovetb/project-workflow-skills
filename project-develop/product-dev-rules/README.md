@@ -1,11 +1,11 @@
 # 产品开发规则
 
-这个目录包含通用工作流和供同一产品的项目按需接入的共享开发规则。模块、源码参照、检索工具、运行配置和测试夹具等项目专有约定由各仓库维护。
+本目录保存可选共享开发规则。通用流程由当前安装的 `project-workflow/SKILL.md` 提供，项目按需引用本目录。模块、源码参照、检索工具、运行配置和测试夹具等项目专有约定由各仓库维护。
 
 - [AGENTS.md](AGENTS.md) 定义编码、模块、数据库、页面和验证约定。
 - [旧工作流导航](docs/agents/workflow.md) 保留历史锚点。当前分流、独立评审与验收统一见已安装的 `project-develop/references/skill-dispatch.md`。
 - [规则维护](docs/agents/rule-maintenance.md) 用于规则审计和按证据增删，按需执行。
-- [角色与模型配置](docs/agents/roles.md) 按技能随附配置委派调查、实施和独立审查，复制技能即可携带分工。
+- [角色与模型配置](docs/agents/roles.md) 说明主会话、按需委派、独立评审和原负责人续做的边界。
 - [工单规范](docs/agents/issue-tracker.md) 和[领域文档约定](docs/agents/domain.md) 指导各项目维护自己的记录。
 - [验收记录模板](templates/acceptance.md) 记录实际入口、业务断言、退出码、证据覆盖和环境恢复。
 - [接入模板](templates/AGENTS.md) 用于产品项目根目录。
@@ -13,7 +13,7 @@
 
 ## 接入产品项目
 
-只使用用户级 `$project-develop` 时，直接在项目中调用技能。通用流程从技能安装目录加载，项目继续使用已有的 `AGENTS.md` 以及它引用的开发、检索、测试和运行约定。
+只用通用流程时直接调用 `$project-workflow`。已有 `$project-develop` 入口沿用同一规则。通用流程从技能安装目录加载，项目继续使用已有的 `AGENTS.md` 以及它引用的开发、检索、测试和运行约定。
 
 采用同一产品的共享规则时，按以下步骤接入。共享文档中的 Markdown 链接相对文档解析。标为 `project-develop/…` 或 `project-workflow/…` 的资源，先从当前技能目录按名称找到对应的 `SKILL.md`，再从该技能根目录读取路径；submodule 和 Junction 使用同一方式。
 

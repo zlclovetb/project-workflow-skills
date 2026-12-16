@@ -15,10 +15,14 @@ MODE_DECLARATION = re.compile(r'(?im)^[ \t]*mode[ \t]*:')
 BOUNDED_MODE = re.compile(MODE_DECLARATION.pattern + r'[ \t]*(design|independent-review)\b', MODE_DECLARATION.flags)
 
 
-def configured_settings(name):
+def configured_settings(name, *, template=False):
     roles = json.loads((Path(__file__).resolve().parents[1]/'agents/roles.json').read_text(encoding='utf-8'))['roles']
     role = roles[name]
-    return {'fork_turns': 'none', 'model': role['model'], 'reasoning_effort': role['reasoning_effort']}
+    settings = {'fork_turns': 'none', 'model': role['model'], 'reasoning_effort': role['reasoning_effort']}
+    if template:
+        settings.update(task_name=f'workflow_{name}__task',
+                        message=f"Workflow role: {name}\n{role['instructions']}\n")
+    return settings
 
 
 def find_rollout(home, thread):
@@ -177,16 +181,32 @@ def repeated_dispatch(event, directory):
     def digest(value):
         return hashlib.sha256(json.dumps(value, ensure_ascii=False).encode()).hexdigest()
 
-    key = digest([event['session_id'], target, message])
+    # A follow-up normally omits the spawn header. Match old ledger entries in either form.
+    variants = {message}
+    named = re.fullmatch(r'workflow_(worker|explorer|researcher)__[a-z0-9_-]+', target)
+    if named:
+        template = configured_settings(named[1], template=True)['message']
+        header = template.splitlines(keepends=True)[0]
+        body = message.removeprefix(template) if message.startswith(template) else message.removeprefix(header)
+        body = body.strip()
+        if body and not body.startswith('User override:'):
+            variants.update((body, header + body, template + body))
+            message = body
+
+    def handoff_key(value):
+        return digest([event['session_id'], target, value])
+
     invocation = digest(event['tool_use_id']) if event.get('tool_use_id') else None
     with closing(sqlite3.connect(directory / 'workflow-dispatch.sqlite', timeout=2)) as conn, conn:
         conn.execute('BEGIN IMMEDIATE')
         conn.execute('CREATE TABLE IF NOT EXISTS handoffs(digest TEXT PRIMARY KEY, invocation TEXT)')
-        saved = conn.execute('SELECT invocation FROM handoffs WHERE digest=?', (key,)).fetchone()
+        keys = [handoff_key(value) for value in variants]
+        slots = ','.join('?' for _ in keys)
+        saved = conn.execute(f'SELECT invocation FROM handoffs WHERE digest IN ({slots})', keys).fetchall()
         if saved:
             # Overlapping hooks can observe the very same tool invocation.
-            return not invocation or saved[0] != invocation
-        conn.execute('INSERT INTO handoffs VALUES (?, ?)', (key, invocation))
+            return not invocation or any(row[0] != invocation for row in saved)
+        conn.execute('INSERT INTO handoffs VALUES (?, ?)', (handoff_key(message), invocation))
     return False
 
 
@@ -241,8 +261,7 @@ def main():
                                                      'permissionDecisionReason': reason}}))
     else:
         try:
-            print(json.dumps({**configured_settings(args.role), 'task_name': f'workflow_{args.role}__task',
-                              'message': f'Workflow role: {args.role}\n'}))
+            print(json.dumps(configured_settings(args.role, template=True)))
         except KeyError:
             parser.error(f'Unknown or incomplete workflow role: {args.role}')
 

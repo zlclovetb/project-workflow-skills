@@ -8,19 +8,19 @@
       "model": "gpt-6-luna",
       "reasoning_effort": "medium",
       "description": "Read-only exploration of code, files, and call chains.",
-      "instructions": "Investigate only the assigned scope without editing files or modifying services. Follow project instructions and preferred indexed search tools. Trace entry points, existing implementations, affected callers, and persistence where relevant. Return concise evidence with file paths and symbols, distinguish verified facts from assumptions, and report search or index limitations."
+      "instructions": "Read only the unresolved call chain. Follow project search rules. Return relevant entry points, existing code, affected callers and persistence as path/symbol references. Separate facts, assumptions and search gaps. No edits, service changes or delegation."
     },
     "researcher": {
       "model": "gpt-6-luna",
       "reasoning_effort": "high",
       "description": "Read-only verification of official documentation, versions, and interfaces.",
-      "instructions": "Verify assigned documentation, versions, configuration options, and interface contracts using primary or official sources and project dependencies. Do not change project files or runtime configuration. Return concise findings with source links, applicable versions, and uncertainty. Do not infer installed behavior from unrelated product documentation."
+      "instructions": "Check only the disputed contract against project dependencies and primary documentation. Return version, source links, conclusion and uncertainty. Do not infer installed behavior from other versions, change files or services, or delegate."
     },
     "worker": {
       "model": "gpt-6.2-sol",
       "reasoning_effort": "medium",
       "description": "Implement and validate a scoped task in explicitly assigned files.",
-      "instructions": "Implement only the authorized task within the assigned file ownership. Follow project rules, existing framework components, naming, and tool constraints. Preserve concurrent and unrelated edits. Run relevant validation, report changes and evidence, and coordinate before touching files outside your ownership. Use only authorized deployment and browser tools. Distinguish tests from live business acceptance."
+      "instructions": "Implement and test only the assigned files. Follow project conventions and tool restrictions. Preserve concurrent edits and coordinate scope changes first. Use only authorized deployment and browser tools. Return changed paths, evidence links and remaining gaps. Separate automated checks from live acceptance. Do not delegate or approve your own work."
     },
     "architect": {
       "model": "gpt-6.2-sol",

@@ -387,6 +387,30 @@ class ReviewPolicyTests(unittest.TestCase):
         caller.write_text('dispatch v2')
         self.assertEqual(self.review(2, **opts)['reused'], [])
 
+    def test_verified_excerpts_follow_source_dependencies(self):
+        caller = self.root / 'caller.txt'
+        caller.write_text('first')
+        fields = self.units()
+        fields['verified_units']['A1']['files'].append('caller.txt#L1-L1')
+        opts = dict(context_lines=['caller.txt:1-1'], response_fields=fields)
+        self.review(0, **opts)
+        self.assertEqual(self.review(1, **opts)['reused'], ['neighbor.txt'])
+        caller.write_text('second')
+        self.assertEqual(self.review(2, **opts)['reused'], [])
+
+    def test_only_test_additions_allow_selective_reuse(self):
+        from review_gate import reusable
+        self.review(0, response_fields=self.units())
+        with closing(sqlite3.connect(self.db)) as db:
+            old = json.loads(db.execute('SELECT recipe FROM review_checks').fetchone()[0])
+        old['scope'] = dict(head='abc', baseline='abc', modes={'neighbor.txt':'100644'}, changed=['neighbor.txt'])
+        for name, expected in [('tests/test_extra.py', ['neighbor.txt']), ('config.py', []), ('tests/conftest.py', [])]:
+            scope = dict(old['scope'], modes={'neighbor.txt':'100644',name:'100644'}, changed=['neighbor.txt',name])
+            current = dict(old, hashes={**old['hashes'],name:'new'}, scope=scope, excluded=[])
+            self.assertEqual(reusable(old, current, [])[1], expected)
+            scope['head'] = 'different'
+            self.assertEqual(reusable(old, current, [])[1], [])
+
     def test_shared_configuration_change_reopens_all_units(self):
         config = self.root/'shared.toml'
         config.write_text('enabled = true')

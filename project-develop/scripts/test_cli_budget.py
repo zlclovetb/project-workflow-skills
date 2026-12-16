@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, redirect_stdout
 from io import StringIO
+import hashlib
 import importlib
 import json
 import os
@@ -503,15 +504,48 @@ class NativeGuardTests(unittest.TestCase):
         self.assertFalse(self.hook(cwd=str(self.root.parent), tool_use_id='fifth'))
         self.assertNotIn(b'Fix invoice', (self.root/'workflow-dispatch.sqlite').read_bytes())
 
-    def test_followup_canonical_path_and_model_validation_precede_reservation(self):
-        pair = configured_settings('worker')
+    def test_followup_reuses_initial_assignment_without_replaying_role_instructions(self):
+        for role in ('explorer', 'researcher', 'worker'):
+            with self.subTest(role=role):
+                self.register_child(role)
+                template = configured_settings(role, template=True)
+                body = 'Trace change #42 in src/page.py'
+                request = dict(template, message=template['message'] + '\n' + body)
+                self.assertFalse(self.hook(tool_input=request))
+                self.assertFalse(self.hook(tool_input=request))
+                args = dict(target='/root/' + template['task_name'], message=body)
+                self.assertIn('already', self.hook(tool_name='followup_task', tool_use_id='again', tool_input=args))
+                self.assertFalse(self.hook(tool_name='followup_task', tool_use_id='new',
+                                           tool_input=dict(args, message=body + ' with evidence v2')))
+                self.assertIn('already', self.hook(tool_name='followup_task', tool_use_id='wrapped',
+                    tool_input=dict(args, message=f'Workflow role: {role}\r\n{body} with evidence v2')))
+
+    def test_previous_template_notification_does_not_reserve_twice(self):
+        template = configured_settings('worker', template=True)
+        template['message'] += 'Check the original ticket'
+        def digest(value):
+            return hashlib.sha256(json.dumps(value, ensure_ascii=False).encode()).hexdigest()
+        path = self.root/'workflow-dispatch.sqlite'
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute('CREATE TABLE handoffs(digest TEXT PRIMARY KEY, invocation TEXT)')
+            db.execute('INSERT INTO handoffs VALUES (?, ?)',
+                       (digest(['parent', template['task_name'], template['message']]), digest('first')))
+        self.assertFalse(self.hook(tool_input=template))
+        with closing(sqlite3.connect(path)) as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM handoffs').fetchone(), (1,))
+
+    def register_child(self, role):
+        pair = configured_settings(role)
         with closing(sqlite3.connect(self.root/'state_1.sqlite')) as db, db:
-            db.executescript("""CREATE TABLE threads(id,model,reasoning_effort,agent_path);
-                CREATE TABLE thread_spawn_edges(parent_thread_id,child_thread_id,status);
-                INSERT INTO thread_spawn_edges VALUES('parent','child','open');
-                INSERT INTO threads(id) VALUES('parent');""")
-            db.execute("INSERT INTO threads VALUES('child',?,?,'/root/workflow_worker__task')",
-                       (pair['model'], pair['reasoning_effort']))
+            db.executescript("""CREATE TABLE IF NOT EXISTS threads(id PRIMARY KEY,model,reasoning_effort,agent_path);
+                CREATE TABLE IF NOT EXISTS thread_spawn_edges(parent_thread_id,child_thread_id,status);
+                INSERT OR IGNORE INTO threads(id) VALUES('parent');""")
+            db.execute("INSERT INTO thread_spawn_edges VALUES('parent',?,'open')", (role,))
+            db.execute("INSERT INTO threads VALUES(?,?,?,?)",
+                       (role, pair['model'], pair['reasoning_effort'], f'/root/workflow_{role}__task'))
+
+    def test_followup_canonical_path_and_model_validation_precede_reservation(self):
+        self.register_child('worker')
         args = dict(target='workflow_worker__task', message='New run log 17')
         self.assertFalse(self.hook(tool_name='followup_task', tool_input=args))
         args['target'] = '/root/' + args['target']

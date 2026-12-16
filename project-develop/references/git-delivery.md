@@ -1,6 +1,8 @@
 # Git delivery: tool preference and hosting adapters
 
-Preserve the project's Shape → Build → Review → Ship [workflow baseline](../../project-workflow/references/workflow-foundation.md). Ordinary Git delivery is the same for GitHub and GitLab. A small independent change or one local commit does not require a stack or hosting CLI.
+Follow the [workflow principles](../../project-workflow/references/workflow-foundation.md#设计原则). Use the [delivery rules](skill-dispatch.md#delivery) to distinguish a development save from publication. Reopen only invalidated checks. Ordinary Git delivery is the same for GitHub and GitLab. A small independent change or one local commit does not require a stack or hosting CLI.
+
+For a development push, check the selected remote, actual tracking ref, default branch, project protections, release triggers and outgoing range, including earlier local commits. A branch prefix alone is insufficient. Use an explicit destination and fast-forward only. Verify the committed tree against the tested scope and read back the remote ref against the intended commit. Record partial progress if the push fails.
 
 ## Project tool selection
 
@@ -28,8 +30,8 @@ Resolve links relative to this reference. Without a skill loader, read the files
 - The bottom request targets the confirmed base; each upper request targets its predecessor's source branch. Record each branch, target, head SHA, parent tip, MR/PR identity, tests and review status in the existing task/delivery record.
 - Planning and read-only requests do not authorize branch rewriting, configuration changes, login, installation, fetch, push, PR/MR creation/update, merge or branch deletion. Reuse authorization already given for the selected actions; do not request it again. Complete a reviewable local plan before asking about genuinely missing external authorization.
 - Preserve unrelated work. Before history rewriting, confirm scope, original tips, working-tree state and recovery points. Do not automatically stash, reset or include other work. Stop on conflicts rather than guessing; verify each rewritten layer and its dependents.
-- Use the project commit format for authorized commits, consulting the installed `conventional-commits` skill when applicable. Push only reviewed branch scope and use an exact expected remote SHA with force-with-lease when authorized rewriting requires it; never use blind force pushes.
-- Required tests and independent review remain gates. Stack publication does not authorize merging, approving requests or deploying. Merge bottom-up only within explicit merge authorization, read back server state and verify the next target/diff before proceeding.
+- Use the project commit format for authorized commits, consulting the installed `conventional-commits` skill when applicable. For stack publication push only reviewed branch scope and use an exact expected remote SHA with force-with-lease when authorized rewriting requires it; never use blind force pushes.
+- All applicable tests and required independent review must be satisfied before publication. Stack publication does not authorize merging, approving requests or deploying. Merge bottom-up only within explicit merge authorization, read back server state and verify the next target/diff before proceeding.
 
 Missing CLI/authentication or unavailable server features are capability gaps, not permission to install tools, bypass protections, guess success or switch to another hosting platform. Deliver the supported local result and clearly retain remote work as pending.
 

@@ -78,6 +78,15 @@ class ReviewGateTests(unittest.TestCase):
                     checks={'page': dict(status='passed', command='python test_pages.py', exitCode=0, observed='11 on one page',
                                          log='.scratch/page.log', sha256=hashlib.sha256(log.read_bytes()).hexdigest())})
 
+    def regression_command(self):
+        (self.home / 'test_pages.py').write_text(
+            'import unittest\nfrom client import page_size\nclass Pages(unittest.TestCase):\n'
+            '    def test_count(self): self.assertEqual(page_size, 11)\n')
+        return [sys.executable, '-B', '-m', 'unittest', 'discover', '-s', '.scratch', '-p', 'test_pages.py']
+
+    def run_fix(self):
+        return self.budget.verify(self.root, '.scratch/fix.json', self.regression_command())
+
     def close_fix(self, record):
         path = self.home / 'fix.json'
         path.write_text(json.dumps(record))
@@ -86,15 +95,15 @@ class ReviewGateTests(unittest.TestCase):
     def test_local_cli_closes_scoped_p2_without_second_model_or_overwriting_review(self):
         record = self.reviewed_fix()
         self.check(False)
-        (self.home / 'fix.json').write_text(json.dumps(record))
         def call(*args):
             return subprocess.run([sys.executable, '-B', runner.__file__, '--task', 'scope', '--phase', *args],
                                   cwd=self.root, env=dict(os.environ, CODEX_HOME=str(self.home)),
                                   capture_output=True, text=True, timeout=20)
-        result = call('close-local', '--evidence', '.scratch/fix.json')
+        result = call('verify', '--evidence', '.scratch/fix.json', '--run', *self.regression_command())
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)['disposition'], 'locally_verified')
         self.git('add', 'client.py')
+        self.assertEqual(json.loads(call('status').stdout)['developmentSave'], 'locally_verified')
         checked = call('check')
         self.assertEqual(checked.returncode, 0, checked.stderr)
         self.assertEqual(json.loads(checked.stdout), json.loads(result.stdout))
@@ -102,7 +111,7 @@ class ReviewGateTests(unittest.TestCase):
         with closing(sqlite3.connect(self.budget.db)) as db:
             self.assertEqual(db.execute('SELECT verdict FROM review_checks').fetchall(), [('changes_required',)])
             self.assertEqual(db.execute('SELECT count(*) FROM calls').fetchone()[0], 1)
-        (self.home / 'page.log').write_text('changed')
+        (self.home / 'fix.json.log').write_text('changed')
         self.check(False)
 
     def test_local_rejects_wrong_scope_incomplete_or_stale_proof(self):
@@ -115,7 +124,7 @@ class ReviewGateTests(unittest.TestCase):
                     dict(checks={'page': dict(check, log='../outside')})):
             with self.subTest(bad=bad), self.assertRaises((runner.Blocked, ValueError)):
                 self.close_fix({**record, **bad})
-        self.close_fix(record)
+        self.budget.verify(self.root, '.scratch/real.json', self.regression_command())
         self.client.write_text('page_size = 12\n')
         with self.assertRaises(runner.Blocked):
             self.budget.check(self.root, 'implementation')
@@ -126,7 +135,8 @@ class ReviewGateTests(unittest.TestCase):
 
     def test_local_closure_detects_rewritten_report(self):
         record = self.reviewed_fix()
-        self.close_fix(record)
+        self.run_fix()
+        record = json.loads((self.home / 'fix.json').read_text())
         record['checks']['page']['observed'] = 'different result'
         (self.home / 'fix.json').write_text(json.dumps(record))
         with self.assertRaisesRegex(runner.Blocked, 'record changed'):
@@ -140,7 +150,7 @@ class ReviewGateTests(unittest.TestCase):
 
     def test_local_closure_does_not_survive_new_independent_review(self):
         record = self.reviewed_fix()
-        self.close_fix(record)
+        self.run_fix()
         self.client.write_text('page_size = 17\n')
         self.response = reply(disposition='changes_required', findings=[dict(id='page', severity='P1', detail='regression')])
         self.review('recheck')
@@ -161,6 +171,141 @@ class ReviewGateTests(unittest.TestCase):
     def test_local_closure_cannot_clear_unknown_gaps(self):
         with self.assertRaises(runner.Blocked):
             self.close_fix(self.reviewed_fix(gaps=['authorization behavior not tested']))
+
+    def test_false_pass_and_handwritten_receipts_cannot_close(self):
+        record = self.reviewed_fix()
+        log = self.home / 'page.log'
+        log.write_text('Ran 2 tests in 0.02s\n\nFAILED (failures=2)\n')
+        record['checks']['page']['sha256'] = hashlib.sha256(log.read_bytes()).hexdigest()
+        with self.assertRaises(runner.Blocked):
+            self.close_fix(record)
+        log.write_text('Ran 2 tests in 0.02s\n\nOK\n')
+        record['checks']['page']['sha256'] = hashlib.sha256(log.read_bytes()).hexdigest()
+        with self.assertRaises(runner.Blocked):
+            self.close_fix(record)
+        self.check(False)
+
+    def test_capture_rejects_false_success_and_invalidates_old_result(self):
+        self.reviewed_fix()
+        self.run_fix()
+        for output in ('Ran 2 tests in 0.02s\n\nFAILED (failures=2)', 'Ran 0 tests in 0.0s\n\nOK',
+                       'not a test report', 'Ran 2 tests in 0.02s\n\nOK (skipped=2)'):
+            with self.assertRaises(runner.Blocked):
+                self.budget.verify(self.root, f'.scratch/{uuid4()}.json', [sys.executable, '-c', f'print({output!r})'])
+            self.check(False)
+        command = self.regression_command()
+        (self.home / 'test_pages.py').write_text('import unittest\nclass Pages(unittest.TestCase):\n'
+                                                 '    def test_bad(self): self.fail()\n')
+        with self.assertRaisesRegex(runner.Blocked, 'Tests exited'):
+            self.budget.verify(self.root, '.scratch/failed.json', command)
+        self.assertEqual(self.budget.status(self.root)['next'], 'diagnose')
+        self.check(False)
+        self.client.write_text('page_size = 14\n')
+        self.assertEqual(self.budget.status(self.root)['next'], 'verify-local')
+
+    def test_local_status_and_repeat_review_share_final_snapshot(self):
+        self.reviewed_fix()
+        self.client.write_text('page_size = 10\n')
+        self.assertEqual(self.budget.status(self.root)['next'], 'fix')
+        self.client.write_text('page_size = 11\n')
+        self.assertEqual(self.budget.status(self.root)['next'], 'verify-local')
+        self.run_fix()
+        self.assertEqual(self.budget.status(self.root)['next'], 'ready')
+        with self.assertRaisesRegex(runner.Blocked, 'locally verified'):
+            self.review('recheck')
+        self.assertEqual(self.launch.call_count, 1)
+        self.client.write_text('page_size = 18\n')
+        self.assertNotEqual(self.budget.status(self.root)['next'], 'ready')
+
+    def test_plan_selects_changed_function_and_call_sites_offline(self):
+        from review_material import suggest
+        self.client.write_text('def page(n):\n    return n // 10\n\ndef unrelated(): return 0\n')
+        (self.root/'user.py').write_text('from client import page\nn = page(23)\n')
+        (self.root/'noise.py').write_text('from other import page\npage(1)\n')
+        (self.root/'test_user.py').write_text('from client import page\nassert page(10) == 1\n')
+        self.git('add', '.')
+        self.git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'page')
+        self.client.write_text(self.client.read_text().replace('n //', '(n + 9) //'))
+        (self.root/'unknown.md').write_text('context')
+        self.log.write_text('private\nRan 1 test in 0.1s\n\nOK\n')
+        result = suggest(self.root, ['.scratch/checks.log'])
+        self.assertEqual(result['evidence'], ['.scratch/checks.log:2-2', '.scratch/checks.log:4-4'])
+        self.assertEqual(result['functions'], {'client.py': ['page']})
+        self.assertEqual(result['diff'], ['client.py'])
+        self.assertEqual(result['file'], ['unknown.md'])
+        self.assertEqual(result['callers'], ['user.py:2-2'])
+        self.assertEqual(result['tests'], ['test_user.py:2-2'])
+        self.assertEqual(result['inspect'], ['unknown.md'])
+        self.assertFalse(self.budget.db.exists())
+
+    def test_status_distinguishes_pause_and_low_risk_without_charging(self):
+        self.assertEqual(self.budget.status(self.root, paused=True)['next'], 'pending')
+        self.assertEqual(self.budget.status(self.root, minor=True)['next'], 'lead-verify')
+        self.assertFalse(self.budget.db.exists())
+        self.reviewed_fix(severity='P1')
+        ledger = self.home/'usage.json'
+        ledger.write_text(json.dumps([dict(stage='build', model='local', tokens=90, estimated=False),
+                                      dict(stage='tester', model='local', tokens=22, estimated=True)]))
+        state = self.budget.status(self.root, minor=True, paused=True, usage_file=ledger)
+        self.assertEqual(state['next'], 'pending')
+        self.assertEqual(state['usage']['cli/build/local']['measuredTokens'], 90)
+        self.assertEqual(state['usage']['cli/tester/local']['estimatedTokens'], 22)
+        self.assertEqual(self.launch.call_count, 1)
+
+    def test_development_save_does_not_reopen_or_approve_review(self):
+        def status(*options):
+            run = subprocess.run([sys.executable, '-B', runner.__file__, '--task', 'scope',
+                                  '--phase', 'status', *options], cwd=self.root,
+                                 env=dict(os.environ, CODEX_HOME=str(self.home)),
+                                 capture_output=True, text=True, check=True, timeout=15)
+            return json.loads(run.stdout)
+
+        self.assertEqual(status('--minor')['developmentSave'], 'lead-verify')
+        self.assertEqual(status('--paused')['developmentSave'], 'verify-and-record-pending')
+        self.assertFalse(self.budget.db.exists())
+        self.reviewed_fix(severity='P1')
+        before = self.budget.db.read_bytes()
+        for options in [(), ('--paused',)]:
+            state = status(*options)
+            self.assertEqual(state['next'], 'pending' if options else 'recheck')
+            self.assertEqual(state['developmentSave'], 'verify-and-record-pending')
+            self.assertNotIn('approval', state)
+        self.check(False)
+        self.assertEqual(self.budget.db.read_bytes(), before)
+        self.assertEqual(self.launch.call_count, 1)
+
+    def test_preview_with_history_does_not_mutate_the_ledger(self):
+        self.reviewed_fix(severity='P1')
+        before = self.budget.db.read_bytes()
+        result = self.review('recheck', preview=True)
+        self.assertGreater(result['sentBytes'], 0)
+        self.assertGreater(result['headerBytes'], 0)
+        self.assertEqual(self.budget.db.read_bytes(), before)
+        self.assertEqual(self.launch.call_count, 1)
+
+    def test_supported_suites_require_consistent_success(self):
+        from workflow_checks import test_counts
+        node = '# tests 2\n# pass 2\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n'
+        for text in [node, '2 passed in 0.1s', 'Ran 2 tests in 0.1s\n\nOK\n']:
+            self.assertEqual(test_counts(text)['passed'], 2)
+        for text in [node + '# fail 0\n', '1 failed\n2 passed in 0.01s', 'Ran 0 tests in 0.1s\nOK',
+                     '1 passed, 1 skipped in 0.5s', 'Ran 1 test in 0s\nFAILED (failures=1)']:
+            with self.subTest(text=text), self.assertRaises(runner.Blocked):
+                test_counts(text)
+
+    def test_verify_rejects_print_only_success(self):
+        self.reviewed_fix()
+        with self.assertRaises(runner.Blocked):
+            self.budget.verify(self.root, '.scratch/fake.json',
+                               [sys.executable, '-c', 'print("Ran 1 test in 0.01s\\nOK")'])
+
+    def test_preview_never_reserves_or_launches(self):
+        options = dict(authors=['owner'], diffs=['client.py'], evidence_lines=['.scratch/checks.log:2-2'])
+        preview = runner.execute(self.root, 'scope', 'review', [], 'preview', preview=True, **options)
+        self.assertGreater(preview['estimatedTokens'], 0)
+        self.assertEqual(preview['phase'], 'review')
+        self.assertFalse(self.budget.db.exists())
+        self.assertEqual(self.launch.call_count, 0)
 
     def test_contradictory_and_incomplete_responses_never_pass(self):
         for value, expected in [

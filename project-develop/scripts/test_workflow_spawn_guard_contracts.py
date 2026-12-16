@@ -165,6 +165,21 @@ class SpawnGuardContracts(unittest.TestCase):
             store(2, second)
             self.assertIsNone(find_rollout(directory, 'parent'))
 
+    def test_handoff_includes_only_selected_role_and_no_prior_conversation(self):
+        cli = [sys.executable, '-B', str(Path(__file__).with_name('role_spawn.py'))]
+        roles = json.loads((Path(__file__).resolve().parents[1] / 'agents/roles.json').read_text(encoding='utf-8'))['roles']
+        for name in ('worker', 'explorer', 'researcher'):
+            with self.subTest(role=name):
+                template = json.loads(subprocess.check_output([*cli, name]))
+                self.assertEqual(template['message'].splitlines(), [f'Workflow role: {name}', roles[name]['instructions']])
+                self.assertEqual(template['fork_turns'], 'none')
+                template['message'] += 'Scope: src. Return only the changed contract and test evidence.'
+                self.assertIsNone(denial({**self.event, 'tool_input': template}))
+        for name in ('architect', 'reviewer'):
+            result = subprocess.run([*cli, name], capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(b'architect_run.py', result.stderr)
+
     def test_native_hook_protocol_and_other_tools(self):
         cli = [sys.executable, '-B', str(Path(__file__).with_name('role_spawn.py'))]
         matcher = subprocess.check_output([*cli, '--matcher'], text=True).strip()

@@ -255,6 +255,9 @@ def local_fix_digest(root, record, call_id, history, pending, digest, contents, 
         if changed.intersection(unit['dependencies']):
             raise Blocked('A retained review depends on the fix; independent recheck required')
 
+    if record is None:
+        return {key: hashlib.sha256((root / key).read_bytes()).hexdigest() for key in sorted(changed)}
+
     def read(key):
         if not isinstance(key, str) or not key.strip():
             raise Blocked('Expected project-relative evidence path')
@@ -338,6 +341,12 @@ def verified_units(recipe, invalid):
         if not all(keys(values) for values in unit.values()):
             continue
         files, dependencies, checks = map(set, (unit['files'], unit['dependencies'], unit['evidence']))
+        # Context is a dependency, never an independently omittable source.
+        excerpts = files & (recipe['support'].keys() - proof)
+        if excerpts and all(re.search(r'#L\d+-L\d+$', key) for key in excerpts):
+            files -= excerpts
+            dependencies |= excerpts
+            unit = dict(unit, files=sorted(files), dependencies=sorted(dependencies))
         references = files | dependencies | checks
         if (files and files <= recipe['hashes'].keys() - proof and checks and checks <= proof
                 and recipe['origin'] not in files
@@ -346,11 +355,25 @@ def verified_units(recipe, invalid):
     return valid
 
 
+def compatible_scope(before, after):
+    if before == after:
+        return True
+    if not before or not after or any(before.get(k) != after.get(k) for k in ('head', 'baseline')):
+        return False
+    prior, current = set(before['changed']), set(after['changed'])
+    if not prior < current or any(before['modes'].get(k) != after['modes'].get(k) for k in prior):
+        return False
+    # New test cases still go to the reviewer. Fixtures, runners and configuration reopen scope.
+    return all(after['modes'].get(k) == '100644' and re.fullmatch(
+        r'(?:.*/)?(?:test_[^/]+[.]py|[^/]+_test[.]py|[^/]+[.](?:test|spec)[.][cm]?[jt]sx?|[^/]+Test[.]java)', k)
+               for k in current - prior)
+
+
 def reusable(previous, packet, include):
     """Use the same decision at dispatch and when replaying the final receipt."""
     state = previous['review']
     if (not {'hashes', 'support', 'proof', 'origin'} <= previous.keys()
-            or packet.get('full') or previous['scope'] != packet['scope']
+            or packet.get('full') or not compatible_scope(previous['scope'], packet['scope'])
             or previous['inputs'].get('excluded') != packet['excluded']
             or previous.get('origin') != packet['origin'] or not valid_coverage(state.get('coverage'))):
         return {}, []

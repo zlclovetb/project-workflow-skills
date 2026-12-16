@@ -82,13 +82,13 @@ python -B -X utf8 ./scripts/test_stacked_delivery.py --output '<新的堆叠交�
 python -B -X utf8 ./scripts/test_git_delivery_preference.py --output '<新的工具偏好验收目录>'
 ```
 
-规格、拆票、评审、工单关闭或代码交付衔接变化时，先运行 `project-develop/scripts/test_workflow_loop.py` 的完整隔离闭环，再按受影响范围复验下述澄清或收尾场景。闭环使用真实 CLI 澄清、规格与依赖工单、Feature/Bug fix 方案调度、跨层功能实现、独立只读 CLI 六视角评审、失败修复复验及本地提交；读取方案和实际行为分别取证，评审缺视角、引用无效或通过时仍有未解决发现均失败。不发布远程 MR 或部署应用。
+按 `project-workflow/references/workflow-foundation.md#维护要求` 选择场景。仅修改说明、链接或未改变执行行为的示例时复用有效证据。涉及规格、拆票、评审、工单关闭或代码交付的跨阶段契约变化时，在授权范围内运行 `project-develop/scripts/test_workflow_loop.py` 的完整隔离闭环，再按受影响范围复验下述澄清或收尾场景。闭环使用真实 CLI 澄清、规格与依赖工单、Feature/Bug fix 方案调度、跨层功能实现、独立只读 CLI 六视角评审、失败修复复验及本地提交；读取方案和实际行为分别取证，评审缺视角、引用无效或通过时仍有未解决发现均失败。不发布远程 MR 或部署应用。
 
 ```powershell
 python -B -X utf8 ./scripts/test_workflow_loop.py --output '<新的闭环验收目录>'
 ```
 
-首票未受本次修复影响时，可使用 `--resume-after-first '<原验收目录>' --output '<新的续跑目录>'` 复验保存产物的业务结果与依赖边界，再重新注入缺陷并从独立评审/新会话修复继续。原失败结果和来源阶段保留，不将续跑描述为一次完整通过；首票行为或澄清/拆票要求改变时从头运行。
+以下是隔离回归夹具的续跑方式。实际项目按 `project-develop/references/skill-dispatch.md#progress-and-reuse` 优先沿用原负责人。首票未受本次修复影响时，可使用 `--resume-after-first '<原验收目录>' --output '<新的续跑目录>'` 复验保存产物的业务结果与依赖边界，再重新注入缺陷并从独立评审/新会话修复继续。原失败结果和来源阶段保留，不将续跑描述为一次完整通过；首票行为或澄清/拆票要求改变时从头运行。
 
 修改回归驱动的方案读取、依赖解析或六视角覆盖判定时，先运行 `python -B -X utf8 ./scripts/test_workflow_dispatch_contracts.py -v`。它检查证据判定的正反例，不替代上述真实 CLI 闭环。
 

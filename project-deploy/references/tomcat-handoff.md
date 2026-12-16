@@ -21,7 +21,7 @@
 
 在现有工单或规格中引用该范围文件及其 SHA-256。PowerShell 可用 `(Get-FileHash .project-workflow/handoff.json.scope.json -Algorithm SHA256).Hash.ToLowerInvariant()` 获取哈希。适用性由项目规程和实际变更决定，并在独立评审时核对。范围变化时同步原决定并复验受影响部分。一次交接覆盖多个应用时，为每个待交付应用列出自己的规格、结果和映射。
 
-完成测试和独立评审后填写交接。上述示例中的 `single-node` 和 `cluster` 从 A1 和 A2 的原始结果读取。交接的 `checks` 只填写其余检查，`scopeSha256` 使用范围确定时记录的哈希。
+按[通用交接条件](../../project-workflow/references/handoff.md#通用交接条件)核对已有测试和独立评审后填写交接。不得将本地复验结果填成 `independent-review` 通过。上述示例中的 `single-node` 和 `cluster` 从 A1 和 A2 的原始结果读取。交接的 `checks` 只填写其余检查，`scopeSha256` 使用范围确定时记录的哈希。
 
 ```json
 {

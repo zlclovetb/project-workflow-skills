@@ -2,7 +2,7 @@
 
 ## 工作方式
 
-- 新交付需求先按用户级 `project-develop/references/skill-dispatch.md#requirement-readback` 复述并处理确认，再按已授权范围执行。关键业务规则不明确时先澄清。
+- 新交付需求按已安装的 `project-develop/references/skill-dispatch.md#requirement-readback` 复述。明确指定无人值守时，在目标明确且已授权的范围内直接推进。仅对未决且影响结果的事项澄清，保留明确的人工放行要求。
 - 修改前确认入口、调用链、共享实现及受影响的调用方，从根因修复。
 - 优先复用现有实现、标准库和框架能力，收敛重复逻辑；采用最小必要改动，不为假设需求新增抽象、配置、模块或依赖。
 - 修改源码优先使用补丁方式，让变更卡片完整展示涉及的文件。
@@ -102,6 +102,7 @@
 
 ## Agent skills
 
-执行项目工作流时，读取共享规则目录下的 [项目工作流](docs/agents/workflow.md)。项目已定义 `$project-develop` 时可通过该技能进入。
+执行项目工作流时从 `project-workflow/SKILL.md` 进入，已有 `$project-develop` 调用继续有效。[兼容导航](docs/agents/workflow.md)供旧引用使用。
+沿用原负责人和有效证据，按需查阅[角色分工](docs/agents/roles.md)。最终交付统一按 `project-develop/references/skill-dispatch.md#acceptance-and-closure` 核对。
 规格与工单约定见 [工单规范](docs/agents/issue-tracker.md)。
 领域术语和 ADR 约定见 [领域文档约定](docs/agents/domain.md)。
